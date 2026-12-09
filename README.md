@@ -29,6 +29,11 @@
 
 - **复现命令**：`uv run color-scope grade docs/assets/source_cafe.jpg --spec examples/interstellar_mann.json -o out_interstellar.jpg --cube out_interstellar.cube`
 
+### 与 DaVinci Resolve 专业节点链无缝协作（`.cube` 3D LUT）
+> 调色后同步烘焙的标准 `33³` / `65³` `.cube` 3D LUT 可直接导入 DaVinci Resolve（如下图 `03` 号 LUT 节点），与 `LensNode` 等第三方 OFX 插件（`02`）及后续手工精细校正节点（`04`）自由串联协作。
+
+<img src="docs/assets/demo_davinci_collab.jpg" width="880" alt="DaVinci Resolve Node Graph Collaboration with .cube 3D LUT" />
+
 ---
 
 ## 核心特点
