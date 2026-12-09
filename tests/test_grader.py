@@ -1,0 +1,138 @@
+"""Unit and parity tests for DaVinci-native grader and .cube 3D LUT baker."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import PyOpenColorIO as OCIO
+from PIL import Image
+
+from ai_color_analyzer import analyze_image, export_cube_lut, grade_image
+from ai_color_analyzer.cli import main as cli_main
+
+
+def _make_sample_image(path: Path) -> Path:
+    h, w = 120, 160
+    arr = np.zeros((h, w, 3), dtype=np.uint8)
+    x = np.linspace(0.0, 1.0, w)[None, :]
+    y = np.linspace(0.0, 1.0, h)[:, None]
+    # Left half: cool blue-cyan sky/window; right half: warm orange wood + bright lamp spot
+    arr[..., 0] = np.clip(x * 220 + (1 - y) * 35, 0, 255).astype(np.uint8)
+    arr[..., 1] = np.clip((1 - y) * 150 + x * 60, 0, 255).astype(np.uint8)
+    arr[..., 2] = np.clip((1 - x) * 230 + (1 - y) * 25, 0, 255).astype(np.uint8)
+    # Bright specular lamp patch at top-right (255, 255, 255)
+    arr[10:25, 120:145] = [255, 255, 255]
+    Image.fromarray(arr, mode="RGB").save(path)
+    return path
+
+
+def test_highlight_rolloff_and_scopes_ceiling(tmp_path: Path) -> None:
+    src = _make_sample_image(tmp_path / "src.png")
+    out = tmp_path / "rolled.png"
+
+    nodes = [
+        {
+            "type": "rgb_curves",
+            "style": "video",
+            "master": [[0.0, 0.06], [0.25, 0.27], [0.6, 0.58], [0.85, 0.74], [1.0, 0.78]],
+        }
+    ]
+    res = grade_image(src, out, nodes)
+    assert Path(res["output"]).exists()
+
+    an = analyze_image(out, sections=["scopes"])
+    wf = an["scopes"]["luma_waveform"]
+    assert wf["min_ire"] >= 5.0
+    assert wf["max_ire"] <= 80.5
+    assert wf["percentiles_ire"]["p99_9"] <= 80.5
+
+
+def test_full_node_chain_and_cube_parity(tmp_path: Path) -> None:
+    src = _make_sample_image(tmp_path / "src.png")
+    graded_png = tmp_path / "graded.png"
+    cube_path = tmp_path / "grade.cube"
+
+    nodes = [
+        {"type": "wb", "temp_shift": 18.0, "tint_shift": -4.0},
+        {
+            "type": "primaries",
+            "style": "video",
+            "exposure": 0.15,
+            "contrast": 1.08,
+            "saturation": 0.95,
+            "lift": [0.01, 0.015, 0.02, 0.02],
+            "gamma": [1.02, 1.0, 0.95, 1.0],
+            "gain": [1.02, 1.0, 0.92, 0.92],
+        },
+        {
+            "type": "hsl",
+            "blue": {"hue": -45, "sat": -15, "lum": -5},
+            "orange": {"hue": 12, "sat": 20, "lum": 4},
+        },
+        {
+            "type": "hue_curves",
+            "style": "video",
+            "hue_sat": [[180, 1.15], [300, 0.6]],
+            "lum_sat": [[0.0, 0.75], [0.5, 1.0], [1.0, 0.7]],
+        },
+        {
+            "type": "qualifier",
+            "hue_center": 200.0,
+            "hue_width": 50.0,
+            "hue_feather": 20.0,
+            "nodes": [{"type": "primaries", "style": "video", "saturation": 0.85}],
+        },
+        {
+            "type": "rgb_mixer",
+            "matrix": [[0.98, 0.02, 0.0], [0.0, 1.0, 0.0], [0.0, 0.02, 0.98]],
+        },
+    ]
+
+    grade_image(src, graded_png, nodes)
+    lut_info = export_cube_lut(cube_path, nodes, size=33, title="Test Grade")
+    assert Path(lut_info["cube_path"]).exists()
+    assert lut_info["entries"] == 33**3
+
+    # Apply the baked .cube to src using OCIO FileTransform and verify parity with direct render
+    with Image.open(src) as im_src, Image.open(graded_png) as im_dir:
+        arr_src = (np.asarray(im_src.convert("RGB"), dtype=np.float32) / 255.0).reshape(-1, 3)
+        arr_dir = np.asarray(im_dir.convert("RGB"), dtype=np.float32) / 255.0
+
+    cfg = OCIO.Config.CreateRaw()
+    ft = OCIO.FileTransform(str(cube_path), interpolation=OCIO.INTERP_LINEAR)
+    proc = cfg.getProcessor(ft).getDefaultCPUProcessor()
+    arr_lut = np.ascontiguousarray(arr_src, dtype=np.float32)
+    proc.applyRGB(arr_lut)
+    arr_lut = arr_lut.reshape(arr_dir.shape)
+
+    mean_abs_err = float(np.mean(np.abs(arr_dir - arr_lut)))
+    assert mean_abs_err < 0.008, f"Direct render vs 33^3 .cube LUT mismatch: {mean_abs_err}"
+
+
+def test_post_effects_and_cli_grade(tmp_path: Path) -> None:
+    src = _make_sample_image(tmp_path / "src.png")
+    spec_path = tmp_path / "recipe.json"
+    out_img = tmp_path / "cli_out.jpg"
+    out_cube = tmp_path / "cli_out.cube"
+
+    spec = {
+        "nodes": [
+            {"type": "wb", "temp_shift": 10.0},
+            {"type": "hsl", "red": {"hue": 20, "sat": 10, "lum": 0}},
+        ],
+        "post_effects": {
+            "vignette": {"amount": -0.25, "midpoint": 0.5, "feather": 0.5},
+            "film_grain": {"amount": 0.06, "size": 1.5, "seed": 7},
+        },
+    }
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+
+    rc = cli_main(
+        ["grade", str(src), "--spec", str(spec_path), "--out", str(out_img), "--cube", str(out_cube)]
+    )
+    assert rc == 0
+    assert out_img.exists() and out_cube.exists()
+    cube_txt = out_cube.read_text(encoding="utf-8")
+    assert "LUT_3D_SIZE 33" in cube_txt
