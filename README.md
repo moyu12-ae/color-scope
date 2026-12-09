@@ -1,23 +1,50 @@
-# AI Color Scope (`ai-color-analyzer`)
+# AI Color Scope (`color-scope`)
 
-专为 AI Agent 设计的无头（Headless）达芬奇级专业色彩科学测量工具（**CLI + MCP Server 双形态**），同时提供单文件自包含的**交互式 HTML 可视化报告页面**供人眼阅读。
+专为 AI Agent 设计的无头（Headless）**达芬奇级专业色彩科学测量与 OpenColorIO 调色引擎**（**CLI + MCP Server 双形态**）：支持 **“示波器测量 → 纯数字门控迭代 → 全分辨率成片渲染 + `.cube` 3D LUT 烘焙 + 交互式 HTML 可视化报告”** 完整闭环。
+
+---
+
+## 效果演示（Showcase）
+
+以下两个跨场景电影仿色案例均**完全脱离外部调色软件**，由 AI 仅通过 `color-scope` 客观示波器与 `color-grade`（OpenColorIO 2.6 + Lightroom 8 色相 HSL + Qualifier 限定器）按 **Numeric-Gate（数值门控）** 闭环调色完成，并同步导出 33³ `.cube` 3D LUT：
+
+### 原图（Coffee Shop Input）
+<img src="docs/assets/source_cafe.jpg" width="680" alt="Source Cafe Image" />
+
+### 案例一：复古胶片青橙色调（麦田参考迁移）
+> 将偏蓝冷调的室内街景窗（`210°`）精准迁入 `180°` 复古电影青，吧台与皮椅转入金棕琥珀调，同时将吊灯高光柔和肩部滚降在 `81.3 IRE`（零撞顶）。
+
+| 参考风格图 | 独立引擎仿色成片 | FFmpeg 四合一示波器验证 |
+| :---: | :---: | :---: |
+| <img src="docs/assets/demo_wheat_ref.jpg" width="280" /> | <img src="docs/assets/demo_wheat_graded.jpg" width="320" /> | <img src="docs/assets/demo_wheat_scopes.jpg" width="300" /> |
+
+- **复现命令**：`uv run color-scope grade docs/assets/source_cafe.jpg --spec examples/wheat_teal_orange.json -o out_wheat.jpg --cube out_wheat.cube`
+
+### 案例二：《星际穿越》冰星银灰钢青色调（跨场景极致收束）
+> 全局饱和度精准收束至 `15.4%`（对齐参考图 `14.3%`），暗部冷钢青与高光暖沙米白实现双向反向分离，高光压平在 `88.8 IRE` 下且零死黑。
+
+| 参考风格图 | 独立引擎仿色成片 | FFmpeg 四合一示波器验证 |
+| :---: | :---: | :---: |
+| <img src="docs/assets/demo_interstellar_ref.jpg" width="280" /> | <img src="docs/assets/demo_interstellar_graded.jpg" width="320" /> | <img src="docs/assets/demo_interstellar_scopes.jpg" width="300" /> |
+
+- **复现命令**：`uv run color-scope grade docs/assets/source_cafe.jpg --spec examples/interstellar_mann.json -o out_interstellar.jpg --cube out_interstellar.cube`
+
+---
 
 ## 核心特点
 
 - **纯客观科学测量**：只输出精确测量数值与客观 Delta 差值，不做主观调色指令偏置，将分析与决策完全交由 AI。
 - **对标 DaVinci Resolve 示波器体系**：
-  1. **Luma Waveform（亮度波形）**：IRE 0–100 分布、关键分位数、动态范围（P99–P01）、黑/白裁切率、水平 8 列空间亮度轮廓。
-  2. **RGB Parade（RGB 分量）**：全局与 **Lift (0–25%) / Gamma (25–75%) / Gain (75–100%)** 三区间三通道均值、中位数、通道差值（`R-G`, `B-G`, `R-B`）及通道溢出率。
-  3. **Vectorscope（矢量示波器）**：12 色相扇区占比与饱和度分布、中性灰占比、**Skin Tone Line（肤色线）**像素占比与色相偏移角度。
+  1. **Luma Waveform（亮度波形）**：IRE 0–100 分布、关键分位数（含 `p99_9` / `p0_1` / `max_ire` / `min_ire` 顶棚底脚监控）、动态范围（P99–P01）、黑/白裁切率、水平 8 列空间亮度轮廓。
+  2. **RGB Parade（RGB 分量）**：全局与 **Lift (0–25%) / Gamma (25–75%) / Gain (75–100%)** 三区间通道均值、中位数与通道差值（`R-G`, `B-G`, `R-B`）。
+  3. **Vectorscope（矢量示波器）**：12 色相扇区占比与饱和度、**杂色散乱熵 `hue_entropy_norm` 与主色轴聚集度**、中性灰占比与 **Skin Tone Line（肤色线）** 偏移。
   4. **CIE 1931 xy / CIE 1976 u'v' 色度图**：亮度加权色度中心、D65 偏移、估算色温 **CCT (K)** 与 **Duv**。
 - **Color Warper 色彩扭曲器 3D 球面模型**：
-  - **色度 - 亮度双正交切面（6×6 网格，支持自定义转轴角度 `pivot` 与 `hsv`/`oklab` 空间）**：输出两个 6×6 像素密度矩阵以及 6 个亮度层级的平均色偏轨迹曲线。
+  - **色度 - 亮度双正交切面（6×6 网格，支持自定义转轴角度 `pivot` 与 `hsv`/`oklab` 空间）** 与 6 层亮度色偏轨迹曲线。
   - **色调 - 饱和度蜘蛛网（12 扇区 × 6 环）**与三维色球质心向量。
-- **直方图 & 取色影调套件**：
-  - Luma / R / G / B 四通道直方图与偏度/溢出统计；
-  - **MMCQ 主色提取**（HEX / RGB / HSL / HSB / CIELAB / Oklab）；
-  - **9 级明度 Zone 分区（Zone 0–VIII）**与影调基调（High/Mid/Low/Full）/ 跨度（Long/Medium/Short）判定；
-  - **色彩和谐度量化评分**。
+- **OpenColorIO 2.6 原生无头调色与 `.cube` 3D LUT 烘焙**：
+  - 自由串联 `wb`、`primaries`（Lift/Gamma/Gain/Offset/Exposure/Contrast/Pivot）、`rgb_curves`（B-Spline）、`hue_curves`（8 条达芬奇矢量曲线）、**Lightroom 8 色相 `hsl`**、`rgb_mixer`、`qualifier`（像素级 HSL/Luma 羽化限定器）；
+  - **直接渲染全分辨率成片**（支持可选后置 `vignette` / `film_grain`）与 **1:1 烘焙导出标准 `.cube` 3D LUT**（`33³` / `65³`）。
 - **交互式 HTML 可视化页面 + FFmpeg 四合一示波器渲染**：一键生成可离线双击打开的达芬奇风格可视化报告页面，支持单图或双图对比切换。
 
 ---

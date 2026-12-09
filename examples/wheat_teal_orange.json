@@ -1,0 +1,64 @@
+{
+  "nodes": [
+    {
+      "type": "wb",
+      "temp_shift": 64.0,
+      "tint_shift": 18.0
+    },
+    {
+      "type": "primaries",
+      "style": "video",
+      "exposure": 0.65,
+      "contrast": 0.96,
+      "pivot": 0.42,
+      "saturation": 0.87,
+      "lift": [0.014, 0.006, -0.004, 0.0],
+      "gamma": [1.05, 1.00, 0.92, 1.10],
+      "gain": [1.01, 1.0, 0.93, 0.93]
+    },
+    {
+      "type": "rgb_curves",
+      "style": "video",
+      "master": [
+        [0.0, 0.065],
+        [0.16, 0.23],
+        [0.42, 0.50],
+        [0.75, 0.74],
+        [1.0, 0.82]
+      ]
+    },
+    {
+      "type": "hsl",
+      "red": {"hue": 18, "sat": 8, "lum": 0},
+      "orange": {"hue": 8, "sat": 14, "lum": 4},
+      "yellow": {"hue": -12, "sat": 6, "lum": 2},
+      "aqua": {"hue": 14, "sat": 10, "lum": -2},
+      "blue": {"hue": -46, "sat": -10, "lum": -6},
+      "purple": {"hue": -35, "sat": -40, "lum": 0},
+      "magenta": {"hue": 15, "sat": -45, "lum": 0}
+    },
+    {
+      "type": "hue_curves",
+      "style": "video",
+      "hue_sat": [[30, 1.04], [180, 1.04], [240, 0.92], [300, 0.50]],
+      "lum_sat": [[0.0, 0.86], [0.40, 1.00], [1.0, 0.55]]
+    },
+    {
+      "type": "qualifier",
+      "luma_min": 0.65,
+      "luma_feather": 0.15,
+      "nodes": [
+        {
+          "type": "primaries",
+          "style": "video",
+          "gain": [1.02, 1.01, 0.94, 1.0],
+          "saturation": 0.85
+        }
+      ]
+    }
+  ],
+  "post_effects": {
+    "vignette": {"amount": -0.14, "midpoint": 0.55, "feather": 0.55},
+    "film_grain": {"amount": 0.05, "size": 1.6, "seed": 42}
+  }
+}
