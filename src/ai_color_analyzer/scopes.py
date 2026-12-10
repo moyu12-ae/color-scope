@@ -149,11 +149,28 @@ def analyze_rgb_parade(
     gamma_mask = (l_flat >= 25.0) & (l_flat <= 75.0)
     gain_mask = l_flat > 75.0
 
+    def _channel_bounds(ch: np.ndarray) -> dict[str, float]:
+        p01, p05, p95, p99, p99_9 = fast_quantiles(ch, [1.0, 5.0, 95.0, 99.0, 99.9], 0.0, 100.001)
+        return {
+            "min": round(float(np.min(ch)), 2),
+            "p01": round(float(p01), 2),
+            "p05": round(float(p05), 2),
+            "p95": round(float(p95), 2),
+            "p99": round(float(p99), 2),
+            "p99_9": round(float(p99_9), 2),
+            "max": round(float(np.max(ch)), 2),
+        }
+
     return {
         "global": _stats(global_all),
         "lift_shadows_0_25": _stats(lift_mask),
         "gamma_midtones_25_75": _stats(gamma_mask),
         "gain_highlights_75_100": _stats(gain_mask),
+        "channel_bounds": {
+            "r": _channel_bounds(r),
+            "g": _channel_bounds(g),
+            "b": _channel_bounds(b),
+        },
         "channel_clipping_pct": {
             "r_low_le_1": round(float(np.mean(r <= 1.0) * 100.0), 3),
             "g_low_le_1": round(float(np.mean(g <= 1.0) * 100.0), 3),

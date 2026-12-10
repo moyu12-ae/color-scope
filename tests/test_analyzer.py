@@ -63,6 +63,10 @@ def test_single_image_full_analysis(tmp_path: Path) -> None:
     assert "lift_shadows_0_25" in parade
     assert "gamma_midtones_25_75" in parade
     assert "gain_highlights_75_100" in parade
+    assert "channel_bounds" in parade
+    for ch in ("r", "g", "b"):
+        cb = parade["channel_bounds"][ch]
+        assert 0.0 <= cb["min"] <= cb["p01"] <= cb["p99"] <= cb["p99_9"] <= cb["max"] <= 100.0
 
     vec = scopes["vectorscope"]
     assert len(vec["hue_sectors_12"]) == 12

@@ -274,6 +274,19 @@ def _compute_objective_delta(ref: dict[str, Any], target: dict[str, Any]) -> dic
                 "rg_diff_delta": _delta(tz.get("rg_diff"), rz.get("rg_diff"), 2),
                 "bg_diff_delta": _delta(tz.get("bg_diff"), rz.get("bg_diff"), 2),
             }
+        if "channel_bounds" in rp and "channel_bounds" in tp:
+            parade_delta["channel_bounds_diff"] = {
+                ch: {
+                    f"{stat}_diff": _delta(tp["channel_bounds"][ch].get(stat), rp["channel_bounds"][ch].get(stat), 2)
+                    for stat in ("min", "p01", "p95", "p99", "p99_9", "max")
+                }
+                for ch in ("r", "g", "b")
+            }
+        if "channel_clipping_pct" in rp and "channel_clipping_pct" in tp:
+            parade_delta["clipping_diff"] = {
+                k: _delta(tp["channel_clipping_pct"].get(k), rp["channel_clipping_pct"].get(k), 3)
+                for k in ("r_low_le_1", "g_low_le_1", "b_low_le_1", "r_high_ge_99", "g_high_ge_99", "b_high_ge_99")
+            }
 
         sector_deltas = []
         for rs, ts in zip(rv["hue_sectors_12"], tv["hue_sectors_12"]):
