@@ -238,3 +238,58 @@ def test_subtractive_density_cmy_and_acescct_lut(tmp_path: Path) -> None:
     )
     assert lut["working_space"] == "acescct"
     assert "# WORKING_SPACE: acescct" in out_cube.read_text(encoding="utf-8")
+
+
+def test_soft_clip_aces2_and_grading_tone(tmp_path: Path) -> None:
+    from ai_color_analyzer.grader import apply_node_chain, export_cube_lut
+
+    # 1. C1 soft_clip shoulder & toe: midtones untouched, HDR highlights monotonic below ceil, blacks above floor
+    ramp = np.array(
+        [
+            [-0.10, -0.10, -0.10],
+            [0.00, 0.00, 0.00],
+            [0.45, 0.45, 0.45],
+            [0.90, 0.90, 0.90],
+            [1.60, 1.60, 1.60],
+            [3.00, 3.00, 3.00],
+        ],
+        dtype=np.float32,
+    )
+    sc_out = apply_node_chain(
+        ramp,
+        [{"type": "soft_clip", "high_knee": 0.68, "high_ceil": 0.88, "low_knee": 0.14, "low_floor": 0.025}],
+        working_space="srgb_display",
+        input_space="srgb_display",
+        output_space="srgb_display",
+        clip_output=False,
+    )
+    assert np.allclose(sc_out[2], ramp[2], atol=1e-6)  # Exact identity in midtones
+    assert 0.025 < sc_out[0, 0] < sc_out[1, 0] < 0.14  # Soft toe lifts negative/zero above floor monotonically
+    assert 0.68 < sc_out[3, 0] < sc_out[4, 0] < sc_out[5, 0] < 0.88  # HDR shoulder monotonic below 0.88
+
+    # 2. OCIO GradingTone + ACES 2.0 tone_mapper + .cube baking
+    hdr_ramp = np.array([[0.18, 0.18, 0.18], [1.5, 1.5, 1.5], [8.0, 8.0, 8.0]], dtype=np.float32)
+    aces_out = apply_node_chain(
+        hdr_ramp,
+        [
+            {"type": "grading_tone", "whites": {"master": 0.85, "start": 0.0, "width": 6.0}, "scontrast": 1.05},
+            {"type": "soft_clip", "tone_mapper": "aces2", "high_knee": 0.72, "high_ceil": 0.90},
+        ],
+        working_space="linear_srgb",
+        input_space="linear_srgb",
+        output_space="srgb_display",
+        clip_output=False,
+    )
+    assert 0.20 < aces_out[0, 0] < aces_out[1, 0] < aces_out[2, 0] <= 0.90
+
+    lut_path = tmp_path / "aces2_softclip.cube"
+    lut_res = export_cube_lut(
+        lut_path,
+        [{"type": "soft_clip", "tone_mapper": "aces2", "high_knee": 0.70, "high_ceil": 0.88, "low_knee": 0.12, "low_floor": 0.02}],
+        size=17,
+        working_space="linear_srgb",
+        input_space="linear_srgb",
+        output_space="srgb_display",
+    )
+    assert lut_res["entries"] == 17**3
+    assert lut_path.exists()

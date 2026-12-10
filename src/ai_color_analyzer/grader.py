@@ -15,6 +15,7 @@ import PyOpenColorIO as OCIO
 from PIL import Image
 
 from .color_math import (
+    _SRGB_TO_XYZ,
     VALID_COLOR_SPACES,
     compute_rec709_luma,
     convert_color_space,
@@ -55,6 +56,35 @@ _STYLE_TO_EXEC_SPACE = {
 }
 
 _RAW_CONFIG = OCIO.Config.CreateRaw()
+_ACES2_SDR_PROCESSOR: OCIO.CPUProcessor | None = None
+
+
+def _get_aces2_sdr_processor() -> OCIO.CPUProcessor:
+    """Lazy-cached OCIO 2.6 ACES 2.0 SDR 100-nit Rec.709 tone-scale CPU processor."""
+    global _ACES2_SDR_PROCESSOR
+    if _ACES2_SDR_PROCESSOR is None:
+        xyz_to_srgb_m = np.linalg.inv(_SRGB_TO_XYZ)
+        m_fwd = [
+            float(_SRGB_TO_XYZ[0, 0]), float(_SRGB_TO_XYZ[0, 1]), float(_SRGB_TO_XYZ[0, 2]), 0.0,
+            float(_SRGB_TO_XYZ[1, 0]), float(_SRGB_TO_XYZ[1, 1]), float(_SRGB_TO_XYZ[1, 2]), 0.0,
+            float(_SRGB_TO_XYZ[2, 0]), float(_SRGB_TO_XYZ[2, 1]), float(_SRGB_TO_XYZ[2, 2]), 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ]
+        m_inv = [
+            float(xyz_to_srgb_m[0, 0]), float(xyz_to_srgb_m[0, 1]), float(xyz_to_srgb_m[0, 2]), 0.0,
+            float(xyz_to_srgb_m[1, 0]), float(xyz_to_srgb_m[1, 1]), float(xyz_to_srgb_m[1, 2]), 0.0,
+            float(xyz_to_srgb_m[2, 0]), float(xyz_to_srgb_m[2, 1]), float(xyz_to_srgb_m[2, 2]), 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ]
+        g = OCIO.GroupTransform()
+        g.appendTransform(OCIO.MatrixTransform(m_fwd))
+        t_inv = OCIO.BuiltinTransform("UTILITY - ACES-AP0_to_CIE-XYZ-D65_BFD")
+        t_inv.setDirection(OCIO.TransformDirection.TRANSFORM_DIR_INVERSE)
+        g.appendTransform(t_inv)
+        g.appendTransform(OCIO.BuiltinTransform("ACES-OUTPUT - ACES2065-1_to_CIE-XYZ-D65 - SDR-100nit-REC709_2.0"))
+        g.appendTransform(OCIO.MatrixTransform(m_inv))
+        _ACES2_SDR_PROCESSOR = _RAW_CONFIG.getProcessor(g).getDefaultCPUProcessor()
+    return _ACES2_SDR_PROCESSOR
 
 
 # ==================== Vectorized Helpers ====================
@@ -148,6 +178,71 @@ def _interpolate_sparse_periodic(anchors: list[tuple[float, float]], base_val: f
 
 
 # ==================== Node Executors ====================
+
+
+def _apply_soft_clip_node(arr: np.ndarray, node: dict[str, Any], *, working_space: str) -> np.ndarray:
+    """C1-continuous endpoint soft shoulder (highlight roll-off), shadow toe, and optional ACES 2.0 roll-off.
+
+    Parameters (all optional, bakeable 1:1 into .cube):
+    - tone_mapper: "aces2" applies OCIO 2.6 ACES 2.0 SDR-100nit-REC709_2.0 before manual endpoint shaping.
+    - high_knee: Display-normalized onset (e.g. 0.68 = 68 IRE). Identity below knee.
+    - high_ceil: Asymptotic top ceiling (e.g. 0.88 = 88 IRE). Compress HDR >1.0 smoothly below ceiling.
+    - highlight_desat: Path-to-white filmic desaturation weight on shoulder [0..1] (default 0.2).
+    - low_knee: Display-normalized shadow onset (e.g. 0.14 = 14 IRE). Identity above knee.
+    - low_floor: Asymptotic soft black floor (e.g. 0.025 = 2.5 IRE), eliminating harsh 0 IRE crush.
+    """
+    work = arr
+    if node.get("tone_mapper") == "aces2":
+        lin = (
+            work.copy()
+            if working_space == "linear_srgb"
+            else np.ascontiguousarray(convert_color_space(work, working_space, "linear_srgb", clip_output=False), dtype=np.float32)
+        )
+        _get_aces2_sdr_processor().applyRGB(lin)
+        work = (
+            lin
+            if working_space == "linear_srgb"
+            else convert_color_space(lin, "linear_srgb", working_space, clip_output=False).astype(np.float32)
+        )
+
+    high_knee = node.get("high_knee")
+    low_knee = node.get("low_knee")
+    if high_knee is None and low_knee is None:
+        return work.astype(np.float32, copy=False)
+
+    srgb = (
+        work.copy()
+        if working_space == "srgb_display"
+        else convert_color_space(work, working_space, "srgb_display", clip_output=False).astype(np.float32)
+    )
+
+    if high_knee is not None:
+        hk = float(high_knee)
+        hc = float(node.get("high_ceil", 1.0))
+        span_hi = max(1e-4, hc - hk)
+        desat = float(np.clip(node.get("highlight_desat", 0.20), 0.0, 1.0))
+        peak = np.max(srgb, axis=-1)
+        above = peak > hk
+        if np.any(above):
+            d_hi = np.maximum(0.0, peak - hk)
+            comp_frac = d_hi / (d_hi + span_hi)
+            peak_new = hk + span_hi * comp_frac
+            ratio = np.where(above, peak_new / np.maximum(peak, 1e-6), 1.0).astype(np.float32)
+            srgb = srgb * ratio[:, None]
+            if desat > 0.0:
+                blend = np.where(above, desat * comp_frac, 0.0).astype(np.float32)
+                srgb = srgb * (1.0 - blend[:, None]) + peak_new[:, None] * blend[:, None]
+
+    if low_knee is not None:
+        lk = float(low_knee)
+        lf = float(node.get("low_floor", 0.0))
+        span_lo = max(1e-4, lk - lf)
+        d_lo = np.maximum(0.0, lk - srgb)
+        srgb = np.where(srgb < lk, lk - span_lo * (d_lo / (d_lo + span_lo)), srgb)
+
+    if working_space == "srgb_display":
+        return srgb.astype(np.float32, copy=False)
+    return convert_color_space(srgb, "srgb_display", working_space, clip_output=False).astype(np.float32)
 
 
 def _apply_subtractive_node(arr: np.ndarray, node: dict[str, Any], *, working_space: str) -> np.ndarray:
@@ -386,6 +481,33 @@ def _build_ocio_transform(
         ]
         return OCIO.MatrixTransform(m44), default_style
 
+    if ntype == "grading_tone":
+        gt = OCIO.GradingTone(style)
+        for attr in ("blacks", "shadows", "midtones", "highlights", "whites"):
+            if attr not in node:
+                continue
+            cfg_val = node[attr]
+            zone = getattr(gt, attr)
+            if isinstance(cfg_val, dict):
+                if "rgbm" in cfg_val:
+                    v = _to_rgbm(cfg_val["rgbm"], 1.0)
+                    zone.red, zone.green, zone.blue, zone.master = v.red, v.green, v.blue, v.master
+                elif "master" in cfg_val:
+                    zone.master = float(cfg_val["master"])
+                if "start" in cfg_val and hasattr(zone, "start"):
+                    zone.start = float(cfg_val["start"])
+                if "width" in cfg_val and hasattr(zone, "width"):
+                    zone.width = float(cfg_val["width"])
+                if "center" in cfg_val and hasattr(zone, "center"):
+                    zone.center = float(cfg_val["center"])
+            else:
+                v = _to_rgbm(cfg_val, 1.0)
+                zone.red, zone.green, zone.blue, zone.master = v.red, v.green, v.blue, v.master
+        if "scontrast" in node:
+            gt.scontrast = float(node["scontrast"])
+        gt.validate()
+        return OCIO.GradingToneTransform(gt, style), style_name
+
     raise ValueError(f"Not an OCIO transform node: {ntype}")
 
 
@@ -465,6 +587,9 @@ def apply_node_chain(
         elif ntype == "subtractive":
             arr = _apply_subtractive_node(arr, node, working_space=working_space)
             i += 1
+        elif ntype == "soft_clip":
+            arr = _apply_soft_clip_node(arr, node, working_space=working_space)
+            i += 1
         elif ntype == "hsl":
             arr = _apply_hsl_node(arr, node, working_space=working_space)
             i += 1
@@ -482,12 +607,12 @@ def apply_node_chain(
                 )
                 arr = arr * (1.0 - alpha[:, None]) + graded * alpha[:, None]
             i += 1
-        elif ntype in ("primaries", "rgb_curves", "hue_curves", "rgb_mixer"):
+        elif ntype in ("primaries", "rgb_curves", "hue_curves", "rgb_mixer", "grading_tone"):
             first_tf, batch_style = _build_ocio_transform(node, default_style=default_style)
             group = OCIO.GroupTransform()
             group.appendTransform(first_tf)
             j = i + 1
-            while j < len(nodes) and nodes[j].get("type") in ("primaries", "rgb_curves", "hue_curves", "rgb_mixer"):
+            while j < len(nodes) and nodes[j].get("type") in ("primaries", "rgb_curves", "hue_curves", "rgb_mixer", "grading_tone"):
                 nxt_style = nodes[j].get("style") or default_style
                 if nxt_style != batch_style:
                     break
