@@ -7,7 +7,7 @@ from typing import Any
 
 import numpy as np
 
-from .color_math import compute_rec709_luma, srgb_to_xyz, xyz_to_xy_uv
+from .color_math import compute_rec709_luma, srgb_to_hsv, srgb_to_xyz, xyz_to_xy_uv
 from .histogram import analyze_histogram, compute_histogram_256
 from .media_io import load_image, make_preview_thumbnail_data_url
 from .palette import (
@@ -27,16 +27,19 @@ ALL_SECTIONS = ("scopes", "warper", "histogram", "palette")
 
 
 def load_image_rgb(image_path: str | Path, max_dim: int = 0) -> tuple[np.ndarray, dict[str, Any]]:
-    """Load raster or camera RAW image as normalized sRGB float64 array (H, W, 3) in [0, 1].
-    Default max_dim=0 preserves full native resolution for accurate pixel analytics.
+    """Load raster or camera RAW image as normalized sRGB float32 array (H, W, 3) in [0, 1].
+    Default max_dim=0 preserves full native resolution while halving memory footprint vs float64.
     """
-    return load_image(image_path, max_dim=max_dim, working_space="srgb_display", dtype=np.float64)
+    return load_image(image_path, max_dim=max_dim, working_space="srgb_display", dtype=np.float32)
 
 
 def _build_visual_payload(
     rgb: np.ndarray,
     warper_pivot_deg: float,
     warper_space: str,
+    *,
+    luma: np.ndarray | None = None,
+    hsv: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Build compact 2D density matrices + thumbnail for the interactive HTML viewer."""
     h_img, w_img, _ = rgb.shape
@@ -45,10 +48,10 @@ def _build_visual_payload(
     thumb_b64 = make_preview_thumbnail_data_url(rgb, max_edge=560, quality=85)
 
     # 2. Luma Waveform 2D matrix (64 rows [0..1] x 128 cols [left..right])
-    luma = np.clip(compute_rec709_luma(rgb), 0.0, 1.0)
-    xs = np.broadcast_to(np.linspace(0.0, 1.0 - 1e-6, w_img), (h_img, w_img)).ravel()
+    luma_arr = np.clip(luma if luma is not None else compute_rec709_luma(rgb), 0.0, 1.0)
+    xs = np.broadcast_to(np.linspace(0.0, 1.0 - 1e-6, w_img, dtype=np.float32), (h_img, w_img)).ravel()
     wf_hist, _, _ = np.histogram2d(
-        luma.ravel(), xs, bins=[64, 128], range=[[0.0, 1.0], [0.0, 1.0]]
+        luma_arr.ravel(), xs, bins=[64, 128], range=[[0.0, 1.0], [0.0, 1.0]]
     )
 
     # 3. RGB Parade 2D matrices (64 rows x 48 cols per channel)
@@ -70,28 +73,29 @@ def _build_visual_payload(
         cr.ravel(), cb.ravel(), bins=[96, 96], range=[[-1.0, 1.0], [-1.0, 1.0]]
     )
 
-    # 5. CIE 1931 xy 2D scatter density (80 x 80 in x:[0,0.8], y:[0,0.9])
-    xyz = srgb_to_xyz(rgb)
-    cx, cy, _, _ = xyz_to_xy_uv(xyz)
-    Y = xyz[..., 1]
-    valid_cie = Y.ravel() > 0.005
-    if np.any(valid_cie):
-        cie_hist, _, _ = np.histogram2d(
-            cy.ravel()[valid_cie],
-            cx.ravel()[valid_cie],
-            bins=[80, 80],
-            range=[[0.0, 0.9], [0.0, 0.8]],
-        )
-    else:
-        cie_hist = np.zeros((80, 80), dtype=np.int32)
+    # 5. CIE 1931 xy 2D scatter density (80 x 80 in x:[0,0.8], y:[0,0.9]) — chunked for low RAM
+    cie_hist = np.zeros((80, 80), dtype=np.int64)
+    flat_rgb = rgb.reshape(-1, 3)
+    for start in range(0, len(flat_rgb), 1_000_000):
+        xyz = srgb_to_xyz(flat_rgb[start : start + 1_000_000])
+        cx, cy, _, _ = xyz_to_xy_uv(xyz)
+        valid_cie = xyz[..., 1] > 0.005
+        if np.any(valid_cie):
+            h_chunk, _, _ = np.histogram2d(
+                cy[valid_cie],
+                cx[valid_cie],
+                bins=[80, 80],
+                range=[[0.0, 0.9], [0.0, 0.8]],
+            )
+            cie_hist += h_chunk.astype(np.int64)
 
     # 6. Color Warper 72x72 dual plane density maps
     warper_maps = compute_warper_scatter_bins(
-        rgb, bins=72, pivot_deg=warper_pivot_deg, space=warper_space
+        rgb, bins=72, pivot_deg=warper_pivot_deg, space=warper_space, hsv=hsv
     )
 
     # 7. High-res 256-bin histogram
-    hist_256 = compute_histogram_256(rgb)
+    hist_256 = compute_histogram_256(rgb, luma=luma_arr)
 
     return {
         "thumbnail_data_url": thumb_b64,
@@ -175,6 +179,11 @@ def analyze_image(
     selected = set(sections) if sections else set(ALL_SECTIONS)
     rgb, meta = load_image_rgb(image_path, max_dim=max_dim)
 
+    need_luma = bool(selected & {"scopes", "histogram", "palette"}) or include_visual_payload
+    need_hsv = ("scopes" in selected) or (("warper" in selected or include_visual_payload) and warper_space == "hsv")
+    luma_shared = np.clip(compute_rec709_luma(rgb), 0.0, 1.0) if need_luma else None
+    hsv_shared = srgb_to_hsv(rgb) if need_hsv else None
+
     result: dict[str, Any] = {
         "schema_version": "1.0",
         "mode": "objective_measurement_only",
@@ -184,9 +193,9 @@ def analyze_image(
 
     if "scopes" in selected:
         result["scopes"] = {
-            "luma_waveform": analyze_luma_waveform(rgb),
-            "rgb_parade": analyze_rgb_parade(rgb),
-            "vectorscope": analyze_vectorscope(rgb),
+            "luma_waveform": analyze_luma_waveform(rgb, luma=luma_shared),
+            "rgb_parade": analyze_rgb_parade(rgb, luma=luma_shared),
+            "vectorscope": analyze_vectorscope(rgb, hsv=hsv_shared),
             "cie_chromaticity": analyze_cie_chromaticity(rgb),
         }
 
@@ -196,15 +205,15 @@ def analyze_image(
             grid_size=warper_grid,
             pivot_deg=warper_pivot_deg,
             space=warper_space,
+            hsv=hsv_shared if warper_space == "hsv" else None,
         )
 
     if "histogram" in selected:
-        result["histogram"] = analyze_histogram(rgb, bins=histogram_bins)
+        result["histogram"] = analyze_histogram(rgb, bins=histogram_bins, luma=luma_shared)
 
     if "palette" in selected:
-        luma = np.clip(compute_rec709_luma(rgb), 0.0, 1.0)
         dominant = extract_dominant_colors_mmcq(rgb, count=palette_count)
-        zones_tone = analyze_zones_and_tone(rgb, luma=luma)
+        zones_tone = analyze_zones_and_tone(rgb, luma=luma_shared)
         harmony = analyze_palette_harmony(dominant)
         result["palette_and_tone"] = {
             "dominant_colors": dominant,
@@ -220,6 +229,8 @@ def analyze_image(
             rgb,
             warper_pivot_deg=warper_pivot_deg,
             warper_space=warper_space,
+            luma=luma_shared,
+            hsv=hsv_shared if warper_space == "hsv" else None,
         )
 
     return result

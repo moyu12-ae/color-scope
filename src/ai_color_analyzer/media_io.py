@@ -11,31 +11,37 @@ import numpy as np
 import rawpy
 from PIL import Image, ImageOps
 
-from .color_math import linear_to_srgb, srgb_to_linear
+from .color_math import VALID_COLOR_SPACES, convert_color_space
 
 RAW_EXTENSIONS: frozenset[str] = frozenset(
     {
+        ".3fr",
+        ".arw",
         ".cr2",
         ".cr3",
+        ".dcr",
+        ".dng",
+        ".erf",
+        ".fff",
+        ".iiq",
+        ".kdc",
+        ".mef",
+        ".mos",
+        ".mrw",
         ".nef",
         ".nrw",
-        ".arw",
-        ".srf",
-        ".sr2",
-        ".dng",
-        ".raf",
         ".orf",
-        ".rw2",
         ".pef",
-        ".srw",
-        ".kdc",
-        ".dcr",
-        ".x3f",
+        ".raf",
         ".raw",
+        ".rw2",
+        ".rwl",
+        ".sr2",
+        ".srf",
+        ".srw",
+        ".x3f",
     }
 )
-
-VALID_IO_SPACES = ("srgb_display", "linear_srgb")
 
 
 def is_raw_file(path: str | Path) -> bool:
@@ -75,8 +81,8 @@ def load_image(
         working_space: Target array encoding: 'srgb_display' or 'linear_srgb'.
         dtype: Output numpy floating dtype (e.g. np.float64 or np.float32).
     """
-    if working_space not in VALID_IO_SPACES:
-        raise ValueError(f"Unsupported working_space={working_space!r}; choose from {VALID_IO_SPACES}")
+    if working_space not in VALID_COLOR_SPACES:
+        raise ValueError(f"Unsupported working_space={working_space!r}; choose from {VALID_COLOR_SPACES}")
 
     p = Path(image_path)
     if not p.exists():
@@ -99,8 +105,8 @@ def load_image(
         arr = rgb16.astype(dtype) / 65535.0
         if max_dim > 0 and max(orig_w, orig_h) > max_dim:
             arr = _downsample_float_rgb(arr, max_dim)
-        if working_space == "srgb_display":
-            arr = linear_to_srgb(arr).astype(dtype, copy=False)
+        if working_space != "linear_srgb":
+            arr = convert_color_space(arr, "linear_srgb", working_space, clip_output=(working_space == "srgb_display")).astype(dtype, copy=False)
     else:
         with Image.open(p) as img:
             img = ImageOps.exif_transpose(img)
@@ -115,8 +121,8 @@ def load_image(
             arr = np.asarray(rgb_img, dtype=dtype) / 255.0
         source_space = "srgb_display"
         bit_depth = 8
-        if working_space == "linear_srgb":
-            arr = srgb_to_linear(arr).astype(dtype, copy=False)
+        if working_space != "srgb_display":
+            arr = convert_color_space(arr, "srgb_display", working_space, clip_output=False).astype(dtype, copy=False)
 
     new_h, new_w, _ = arr.shape
     meta = {

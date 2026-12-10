@@ -10,7 +10,7 @@ from typing import Any
 
 import numpy as np
 
-from .color_math import compute_rec709_luma, rgb_tuple_to_all_spaces
+from .color_math import compute_rec709_luma, fast_quantiles, rgb_tuple_to_all_spaces
 
 # ==================== 1. MMCQ Dominant Palette ====================
 
@@ -190,8 +190,7 @@ def analyze_zones_and_tone(
         )
 
     mean_255 = float(np.mean(luma_255))
-    median_255 = float(np.median(luma_255))
-    p01, p99 = np.percentile(luma_255, [1.0, 99.0])
+    p01, median_255, p99 = fast_quantiles(luma_255, [1.0, 50.0, 99.0], 0.0, 255.001)
     span_255 = float(p99 - p01)
 
     shadow_pct = float(pct_list[0] + pct_list[1] + pct_list[2] + pct_list[3])  # Zones 0-III (0-29%)

@@ -36,3 +36,4 @@ dist/
 !docs/
 !docs/assets/
 !docs/assets/*
+tests/outputs/

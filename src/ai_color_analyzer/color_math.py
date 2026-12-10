@@ -66,7 +66,31 @@ _DI_M = 10.44426855
 _DI_LIN_CUT = 0.00262409
 _DI_LOG_CUT = 0.02740668
 
-VALID_COLOR_SPACES = ("srgb_display", "linear_srgb", "dwg_intermediate")
+# Academy ACES AP1 <-> Linear sRGB (D65 via Bradford chromatic adaptation, matching OCIO BuiltinTransform)
+_LINEAR_SRGB_TO_AP1 = np.array(
+    [
+        [0.61309740, 0.33952317, 0.04737945],
+        [0.07019372, 0.91635390, 0.01345240],
+        [0.02061559, 0.10956977, 0.86981463],
+    ],
+    dtype=np.float64,
+)
+
+_AP1_TO_LINEAR_SRGB = np.array(
+    [
+        [1.70505100, -0.62179214, -0.08325887],
+        [-0.13025641, 1.14080480, -0.01054832],
+        [-0.02400336, -0.12896897, 1.15297230],
+    ],
+    dtype=np.float64,
+)
+
+_ACESCCT_X_BRK = 0.0078125
+_ACESCCT_Y_BRK = 0.155251141552511
+_ACESCCT_A = 10.5402377416545
+_ACESCCT_B = 0.0729055341958355
+
+VALID_COLOR_SPACES = ("srgb_display", "linear_srgb", "dwg_intermediate", "acescct")
 
 
 def srgb_to_linear(rgb: np.ndarray) -> np.ndarray:
@@ -108,6 +132,27 @@ def dwg_intermediate_to_linear_srgb(rgb_dwg: np.ndarray) -> np.ndarray:
     return dwg_lin @ _DWG_TO_LINEAR_SRGB.T
 
 
+def linear_srgb_to_acescct(rgb_lin: np.ndarray) -> np.ndarray:
+    """Convert unclipped linear sRGB (D65) to ACES AP1 / ACEScct (D60 adapted)."""
+    ap1 = np.asarray(rgb_lin, dtype=np.float64) @ _LINEAR_SRGB_TO_AP1.T
+    return np.where(
+        ap1 <= _ACESCCT_X_BRK,
+        _ACESCCT_A * ap1 + _ACESCCT_B,
+        (np.log2(np.maximum(ap1, _ACESCCT_X_BRK)) + 9.72) / 17.52,
+    )
+
+
+def acescct_to_linear_srgb(rgb_acct: np.ndarray) -> np.ndarray:
+    """Convert ACES AP1 / ACEScct back to linear sRGB (D65)."""
+    v = np.asarray(rgb_acct, dtype=np.float64)
+    ap1 = np.where(
+        v <= _ACESCCT_Y_BRK,
+        (v - _ACESCCT_B) / _ACESCCT_A,
+        2.0 ** (v * 17.52 - 9.72),
+    )
+    return ap1 @ _AP1_TO_LINEAR_SRGB.T
+
+
 def convert_color_space(
     arr: np.ndarray,
     src_space: str,
@@ -115,7 +160,7 @@ def convert_color_space(
     *,
     clip_output: bool = False,
 ) -> np.ndarray:
-    """Convert float RGB arrays between 'srgb_display', 'linear_srgb', and 'dwg_intermediate'."""
+    """Convert float RGB arrays between 'srgb_display', 'linear_srgb', 'dwg_intermediate', and 'acescct'."""
     if src_space not in VALID_COLOR_SPACES:
         raise ValueError(f"Unsupported source color space {src_space!r}; choose from {VALID_COLOR_SPACES}")
     if dst_space not in VALID_COLOR_SPACES:
@@ -130,6 +175,8 @@ def convert_color_space(
         lin = srgb_to_linear(out)
     elif src_space == "dwg_intermediate":
         lin = dwg_intermediate_to_linear_srgb(out)
+    elif src_space == "acescct":
+        lin = acescct_to_linear_srgb(out)
     else:
         lin = out
 
@@ -138,15 +185,50 @@ def convert_color_space(
         res = lin
     elif dst_space == "srgb_display":
         res = linear_to_srgb(lin, clip=clip_output)
-    else:
+    elif dst_space == "dwg_intermediate":
         res = linear_srgb_to_dwg_intermediate(lin)
+    else:
+        res = linear_srgb_to_acescct(lin)
 
     return np.clip(res, 0.0, 1.0) if clip_output else res
 
 
 def compute_rec709_luma(rgb: np.ndarray) -> np.ndarray:
-    """Compute Rec.709 Luma Y' from normalized sRGB (..., 3) in [0, 1]."""
-    return np.tensordot(rgb, REC709_LUMA_WEIGHTS, axes=([-1], [0]))
+    """Compute Rec.709 Luma Y' from normalized sRGB (..., 3), preserving float32 if input is float32."""
+    arr = np.asarray(rgb)
+    dt = np.float32 if arr.dtype == np.float32 else np.float64
+    w = REC709_LUMA_WEIGHTS.astype(dt, copy=False)
+    return (arr[..., 0] * w[0] + arr[..., 1] * w[1] + arr[..., 2] * w[2]).astype(dt, copy=False)
+
+
+def fast_quantiles(
+    values: np.ndarray,
+    percentiles: list[float] | tuple[float, ...],
+    vmin: float,
+    vmax: float,
+    *,
+    bins: int = 4096,
+    sort_threshold: int = 2_000_000,
+) -> list[float]:
+    """Compute exact np.percentile for <=2M elements, or 4096-bin O(N) CDF quantiles above 2M."""
+    flat = np.asarray(values).ravel()
+    if flat.size == 0:
+        return [0.0 for _ in percentiles]
+    if flat.size <= sort_threshold:
+        res = np.percentile(flat, percentiles)
+        return [float(x) for x in np.atleast_1d(res)]
+
+    counts, edges = np.histogram(flat, bins=bins, range=(float(vmin), float(vmax)))
+    total = int(counts.sum())
+    if total <= 0:
+        res = np.percentile(flat, percentiles)
+        return [float(x) for x in np.atleast_1d(res)]
+    cdf = np.cumsum(counts, dtype=np.float64) / float(total)
+    # Linearly interpolate against bin right-edges [edges[0] .. edges[-1]]
+    xp = np.concatenate(([0.0], cdf))
+    targets = np.asarray(percentiles, dtype=np.float64) / 100.0
+    vals = np.interp(targets, xp, edges)
+    return [float(x) for x in vals]
 
 
 def srgb_to_xyz(rgb: np.ndarray) -> np.ndarray:
@@ -216,15 +298,17 @@ def srgb_to_oklab(rgb: np.ndarray) -> np.ndarray:
 
 
 def srgb_to_hsv(rgb: np.ndarray) -> np.ndarray:
-    """Vectorized sRGB [0, 1] -> HSV (H in [0, 360), S in [0, 1], V in [0, 1])."""
-    rgb = np.asarray(rgb, dtype=np.float64)
+    """Vectorized sRGB [0, 1] -> HSV (H in [0, 360), S in [0, 1], V in [0, 1]), preserving float32 if input is float32."""
+    rgb_arr = np.asarray(rgb)
+    dt = np.float32 if rgb_arr.dtype == np.float32 else np.float64
+    rgb = rgb_arr.astype(dt, copy=False)
     r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
     cmax = np.maximum(np.maximum(r, g), b)
     cmin = np.minimum(np.minimum(r, g), b)
     delta = cmax - cmin
 
-    h = np.zeros_like(cmax)
-    mask = delta > 1e-8
+    h = np.zeros_like(cmax, dtype=dt)
+    mask = delta > 1e-6
     r_eq = mask & (cmax == r)
     g_eq = mask & (cmax == g) & ~r_eq
     b_eq = mask & ~r_eq & ~g_eq
@@ -234,7 +318,7 @@ def srgb_to_hsv(rgb: np.ndarray) -> np.ndarray:
     h[b_eq] = 60.0 * (((r[b_eq] - g[b_eq]) / delta[b_eq]) + 4.0)
     h = h % 360.0
 
-    s = np.where(cmax > 1e-8, delta / np.maximum(cmax, 1e-8), 0.0)
+    s = np.where(cmax > 1e-6, delta / np.maximum(cmax, 1e-6), dt(0.0)).astype(dt, copy=False)
     v = cmax
     return np.stack([h, s, v], axis=-1)
 
