@@ -133,9 +133,16 @@ def test_compact_single_image_mode(tmp_path: Path) -> None:
     cmp_res = analyze_image(img_path, detail="compact")
     assert "density_grid_pct" not in cmp_res["color_warper"]["chroma_luma_plane_a"]
     assert "luma_trajectory" in cmp_res["color_warper"]["chroma_luma_plane_a"]
+    std_traj_pt = std_res["color_warper"]["chroma_luma_plane_a"]["luma_trajectory"][0]
+    traj_pt = cmp_res["color_warper"]["chroma_luma_plane_a"]["luma_trajectory"][0]
+    assert set(traj_pt.keys()) == set(std_traj_pt.keys())
     assert "bins_pct" not in cmp_res["histogram"]["luma"]
-    assert len(cmp_res["palette_and_tone"]["tone_and_zones"]["zones_9_pct"]) == 9
-    assert len(json.dumps(cmp_res)) < len(json.dumps(std_res)) * 0.65
+    assert len(cmp_res["palette_and_tone"]["tone_and_zones"]["zones_9"]) == 9
+    std_swatch = std_res["palette_and_tone"]["dominant_colors"][0]
+    cmp_swatch = cmp_res["palette_and_tone"]["dominant_colors"][0]
+    assert set(cmp_swatch.keys()).issubset(set(std_swatch.keys()))
+    assert {"rank", "hex", "ratio_pct", "hsb", "cielab"}.issubset(set(cmp_swatch.keys()))
+    assert len(json.dumps(cmp_res)) < len(json.dumps(std_res)) * 0.70
 
 
 def test_html_visual_reports(tmp_path: Path) -> None:
@@ -168,3 +175,82 @@ def test_cli_and_ffmpeg_renderer(tmp_path: Path) -> None:
     assert Path(ren["output"]).exists()
     with Image.open(out_png) as quad:
         assert quad.size == (640, 360)
+
+
+def test_palette_sum_100_and_zone_alignment(tmp_path: Path) -> None:
+    grad = _make_synthetic_image(tmp_path / "palette_check.png", "gradient")
+    res = analyze_image(grad, palette_count=6)
+    dom = res["palette_and_tone"]["dominant_colors"]
+    assert round(sum(c["ratio_pct"] for c in dom), 2) == 100.0
+    zones = res["palette_and_tone"]["tone_and_zones"]["zones_9"]
+    assert round(sum(z["pixel_pct"] for z in zones), 2) == 100.0
+
+    # Verify 18% linear gray (~118 sRGB = 46.3%) maps cleanly into Zone V (Middle Gray 18%)
+    mid_gray_path = tmp_path / "midgray18.png"
+    Image.fromarray(np.full((64, 64, 3), 118, dtype=np.uint8), mode="RGB").save(mid_gray_path)
+    mid_res = analyze_image(mid_gray_path, sections=["palette"])
+    tz = mid_res["palette_and_tone"]["tone_and_zones"]
+    assert tz["dominant_zone"] == 5
+    assert "Zone V (Middle Gray 18%" in tz["zones_9"][5]["zone"]
+
+
+def test_area_weighted_harmony_and_full_res_default(tmp_path: Path) -> None:
+    from ai_color_analyzer.palette import analyze_palette_harmony
+
+    # Full-res default (max_dim=0) must not downsample a 1400x1100 image
+    hi_path = tmp_path / "hires.png"
+    arr = np.full((1100, 1400, 3), 60, dtype=np.uint8)
+    arr[10:20, 10:20] = 250
+    Image.fromarray(arr, mode="RGB").save(hi_path)
+    res = analyze_image(hi_path, sections=["scopes"])
+    assert res["image_meta"]["original_resolution"] == [1400, 1100]
+    assert res["image_meta"]["analyzed_resolution"] == [1400, 1100]
+
+    # Verify area weighting: 95% low-sat swatch vs 5% high-sat swatch -> weighted sat mean stays low
+    harmony = analyze_palette_harmony(
+        [
+            {"ratio_pct": 95.0, "hsb": [35.0, 20.0, 50.0]},
+            {"ratio_pct": 5.0, "hsb": [210.0, 90.0, 80.0]},
+        ]
+    )
+    assert harmony["weighting"] == "area_pct"
+    assert harmony["saturation_mean_pct"] < 26.0
+
+
+def test_raw_pipeline_mocked(tmp_path: Path, monkeypatch) -> None:
+    import rawpy
+    from ai_color_analyzer.grader import grade_image
+
+    dummy_raw = tmp_path / "sample.dng"
+    dummy_raw.write_bytes(b"MOCK_DNG")
+
+    class _FakeRaw:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def postprocess(self, **kwargs):
+            assert kwargs.get("output_bps") == 16
+            assert kwargs.get("no_auto_bright") is True
+            # Return synthetic 16-bit linear sRGB gradient
+            grad = np.linspace(1000, 45000, 80 * 100 * 3, dtype=np.uint16).reshape(80, 100, 3)
+            return grad
+
+    monkeypatch.setattr(rawpy, "imread", lambda _p: _FakeRaw())
+    res = analyze_image(dummy_raw, sections=["scopes", "palette"])
+    assert res["image_meta"]["is_raw"] is True
+    assert res["image_meta"]["bit_depth"] == 16
+    assert res["image_meta"]["original_resolution"] == [100, 80]
+
+    out_jpg = tmp_path / "graded_from_raw.jpg"
+    gr = grade_image(
+        dummy_raw,
+        out_jpg,
+        [{"type": "wb", "temp_shift": 12.0}],
+        working_space="linear_srgb",
+    )
+    assert gr["is_raw"] is True
+    assert gr["working_space"] == "linear_srgb"
+    assert out_jpg.exists()

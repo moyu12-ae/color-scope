@@ -77,12 +77,19 @@ uv run color-scope report ref.jpg --target graded.jpg -o compare_report.html --o
 # 调用 FFmpeg 渲染 2x2 四合一示波器 PNG 监控图
 uv run color-scope render-scopes photo.jpg -o scopes_quad.png
 
-# 脱离外部软件，直接用达芬奇原生节点链渲染成片并同时烘焙 .cube 3D LUT
-uv run color-scope grade photo.jpg --spec recipe.json -o graded.jpg --cube look.cube
+# 脱离外部软件，直接用达芬奇原生节点链渲染成片（支持 JPG/PNG 及相机 RAW：DNG/CR2/CR3/ARW/NEF/RAF）并同时烘焙带色彩空间标记的 .cube 3D LUT
+uv run color-scope grade photo.dng --spec recipe.json -o graded.jpg --working-space linear_srgb --cube look.cube
 
-# 仅将节点配方烘焙为 .cube 3D LUT
-uv run color-scope export-lut --spec recipe.json -o look.cube --size 33
+# 仅将节点配方烘焙为 DaVinci Wide Gamut Intermediate 空间的 .cube 3D LUT
+uv run color-scope export-lut --spec recipe.json -o dwg_look.cube --size 33 --working-space dwg_intermediate --input-space dwg_intermediate --output-space dwg_intermediate
 ```
+
+### 1.5 统一全分辨率、RAW 解码与工作色彩空间
+
+- **分析与渲染零隐式降采样**：`analyze`、`compare`、`grade`、`render-scopes` 默认均以 `max_dim=0` 运行在 100% 原生分辨率；仅用于人眼预览/AI 看图的缩略图生成（`make_preview_thumbnail_data_url`）才独立缩放，确保亮部峰值与微弱杂色在分析阶段不被双线性插值抹平。
+- **相机 RAW 原生管线（`rawpy` 16-bit）**：支持 `.dng` / `.cr2` / `.cr3` / `.nef` / `.arw` / `.raf` / `.orf` / `.rw2` 等格式，采用 `use_camera_wb=True, no_auto_bright=True, output_bps=16, gamma=(1, 1)` 直接解码至线性 sRGB。
+- **无裁切工作空间与显式 LUT 契约**：调色节点链支持 `srgb_display`、`linear_srgb`、`dwg_intermediate` 三种统一工作空间，节点之间全程使用未裁切的 `float32` 传递（仅在最终输出时才按目标空间裁切到 `[0, 1]`），并在 `.cube` 文件头自动写入 `# INPUT_SPACE:` / `# WORKING_SPACE:` / `# OUTPUT_SPACE:` 元数据。
+- **跨模式一致的 JSON Schema**：`detail="compact"` 仅剔除大型二维密度矩阵和直方图柱状数组，保留与 `detail="standard"` 完全一致的键名；MMCQ 支配色通过全图最近质心重分配确保 `sum(ratio_pct) == 100.0`，色彩和谐度全程采用面积占比加权，9 级明度分区以 18% 中灰（`46.1% sRGB`）为 Zone V 中心对齐。
 
 ### 2. MCP Server 挂载配置
 
@@ -126,3 +133,13 @@ uv run color-scope export-lut --spec recipe.json -o look.cube --size 33
 ```bash
 uv run pytest
 ```
+
+---
+
+## 开源协议与致谢
+
+本项目以 **[MIT License](LICENSE)** 开源发布，第三方依赖许可与设计灵感致谢详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)：
+- **OpenColorIO** (`BSD-3-Clause`) — 原生 Primary / RGB Curves / Hue Curves / Matrix 数学后端
+- **NumPy** (`BSD-3-Clause`) / **Pillow** (`HPND`) / **rawpy** (`MIT`, LibRaw) / **MCP Python SDK** (`MIT`)
+- **FFmpeg** (`LGPL/GPL`) — 可选 2x2 示波器监控 PNG 渲染
+- **概念致谢**：参考了 [qingshangongzai/Color_Card](https://github.com/qingshangongzai/Color_Card) 的配色卡片与分区影调思路，以及《体验引擎：游戏设计全景探秘》中的“优雅（Elegance）”工程设计原则。

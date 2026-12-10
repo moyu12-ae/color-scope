@@ -136,3 +136,46 @@ def test_post_effects_and_cli_grade(tmp_path: Path) -> None:
     assert out_img.exists() and out_cube.exists()
     cube_txt = out_cube.read_text(encoding="utf-8")
     assert "LUT_3D_SIZE 33" in cube_txt
+
+
+def test_unclipped_linear_workspace_headroom_and_cube_metadata(tmp_path: Path) -> None:
+    from ai_color_analyzer.color_math import convert_color_space
+    from ai_color_analyzer.grader import apply_node_chain, export_cube_lut
+
+    # Verify round-trip unclipped HDR headroom across DWG Intermediate
+    hdr_in = np.array([[2.5, 1.2, 0.18]], dtype=np.float64)
+    dwg = convert_color_space(hdr_in, "linear_srgb", "dwg_intermediate", clip_output=False)
+    back = convert_color_space(dwg, "dwg_intermediate", "linear_srgb", clip_output=False)
+    assert np.allclose(hdr_in, back, atol=1e-5)
+
+    # Boost exposure +2 stops then recover -2 stops in linear_srgb; bright highlights (>1.0 after node 1) must not clip
+    ramp = np.array([[0.2, 0.2, 0.2], [0.6, 0.6, 0.6], [0.9, 0.9, 0.9]], dtype=np.float32)
+    nodes = [
+        {"type": "primaries", "exposure": 2.0},
+        {"type": "primaries", "exposure": -2.0},
+    ]
+    out = apply_node_chain(
+        ramp,
+        nodes,
+        working_space="linear_srgb",
+        input_space="linear_srgb",
+        output_space="linear_srgb",
+        clip_output=False,
+    )
+    assert np.allclose(out, ramp, atol=1e-4)
+
+    # Verify explicit space metadata in exported .cube LUT header
+    lut_path = tmp_path / "dwg_grade.cube"
+    lut_res = export_cube_lut(
+        lut_path,
+        [{"type": "wb", "temp_shift": 10.0}],
+        size=17,
+        working_space="dwg_intermediate",
+        input_space="dwg_intermediate",
+        output_space="dwg_intermediate",
+    )
+    assert lut_res["input_space"] == "dwg_intermediate"
+    cube_txt = lut_path.read_text(encoding="utf-8")
+    assert "# INPUT_SPACE: dwg_intermediate" in cube_txt
+    assert "# WORKING_SPACE: dwg_intermediate" in cube_txt
+    assert "# OUTPUT_SPACE: dwg_intermediate" in cube_txt
