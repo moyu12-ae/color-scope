@@ -38,20 +38,20 @@ def analyze_image_colors(
     image_path: str,
     sections: list[str] | None = None,
     detail: str = "compact",
-    max_dim: int = 1024,
+    max_dim: int = 0,
     warper_grid: int = 6,
     warper_pivot_deg: float = 0.0,
     warper_space: str = "hsv",
     palette_count: int = 6,
     histogram_bins: int = 16,
 ) -> dict[str, Any]:
-    """Analyze a single image and return pure objective color science measurements.
+    """Analyze a single raster or camera RAW image and return pure objective color science measurements.
 
     Args:
-        image_path: Absolute or relative path to the image file.
+        image_path: Absolute or relative path to the image or camera RAW file (.dng/.cr2/.arw/.nef/...).
         sections: Optional subset of ["scopes", "warper", "histogram", "palette"]. Omit for all.
-        detail: "compact" (default, omits large 2D/bin arrays to minimize AI tokens) or "standard".
-        max_dim: Max edge resolution for sampling (default 1024, 0 for original size).
+        detail: "compact" (default, omits large 2D/bin arrays to minimize AI tokens while keeping identical keys) or "standard".
+        max_dim: Max edge resolution for sampling (default 0 preserves full native pixels).
         warper_grid: Color Warper grid resolution (default 6 for 6x6).
         warper_pivot_deg: Color Warper pivot rotation angle in degrees (default 0.0).
         warper_space: Color Warper coordinate space ("hsv" or "oklab").
@@ -79,7 +79,7 @@ def compare_image_colors(
     sections: list[str] | None = None,
     only_delta: bool = True,
     detail: str = "compact",
-    max_dim: int = 1024,
+    max_dim: int = 0,
     warper_grid: int = 6,
     warper_pivot_deg: float = 0.0,
     warper_space: str = "hsv",
@@ -88,12 +88,12 @@ def compare_image_colors(
     """Compare a target image against a reference image and return objective Delta (target - reference).
 
     Args:
-        reference_path: Path to the reference image.
-        target_path: Path to the target image being evaluated.
+        reference_path: Path to the reference image or camera RAW file.
+        target_path: Path to the target image or camera RAW file being evaluated.
         sections: Optional subset of ["scopes", "warper", "histogram", "palette"]. Omit for all.
         only_delta: If True (default), returns compact summaries + delta only (saves ~85% tokens).
         detail: "compact" (default, filters tiny hue sector noise) or "standard".
-        max_dim: Max edge resolution for sampling (default 1024).
+        max_dim: Max edge resolution for sampling (default 0 preserves full native pixels).
         warper_grid: Color Warper grid resolution (default 6).
         warper_pivot_deg: Color Warper pivot angle in degrees.
         warper_space: Color Warper coordinate space ("hsv" or "oklab").
@@ -187,13 +187,21 @@ def grade_image_nodes(
     image_path: str,
     output_path: str,
     nodes: list[dict[str, Any]],
+    working_space: str = "srgb_display",
+    output_space: str = "srgb_display",
+    lut_input_space: str = "srgb_display",
     post_effects: dict[str, Any] | None = None,
     output_cube_path: str | None = None,
     lut_size: int = 33,
     lut_title: str = "AI Color Scope Grade",
     quality: int = 95,
 ) -> dict[str, Any]:
-    """Apply a DaVinci-native grading node chain to an image and optionally bake a .cube 3D LUT.
+    """Apply a DaVinci-native grading node chain to a raster or RAW image and optionally bake a .cube 3D LUT.
+
+    Color working spaces (`working_space`, `output_space`, `lut_input_space`):
+    - `"srgb_display"`: Display-referred sRGB gamma (unclipped intermediate float32)
+    - `"linear_srgb"`: Scene-linear Rec.709/sRGB primaries (ideal for camera RAW)
+    - `"dwg_intermediate"`: DaVinci Wide Gamut / DaVinci Intermediate log curve
 
     Supported node types in `nodes`:
     - `wb`: {"type": "wb", "temp_shift": -100..100, "tint_shift": -100..100} (or rg_gain/bg_gain)
@@ -212,6 +220,8 @@ def grade_image_nodes(
         image_path,
         output_path,
         nodes,
+        working_space=working_space,
+        output_space=output_space,
         post_effects=post_effects,
         quality=quality,
     )
@@ -221,6 +231,9 @@ def grade_image_nodes(
             nodes,
             size=lut_size,
             title=lut_title,
+            working_space=working_space,
+            input_space=lut_input_space,
+            output_space=output_space,
             post_effects=post_effects,
         )
     return res
@@ -232,13 +245,19 @@ def export_cube_lut_file(
     nodes: list[dict[str, Any]],
     size: int = 33,
     title: str = "AI Color Scope Grade",
+    working_space: str = "srgb_display",
+    input_space: str = "srgb_display",
+    output_space: str = "srgb_display",
 ) -> dict[str, Any]:
-    """Bake any per-pixel grading node chain into a standard DaVinci-compatible .cube 3D LUT file."""
+    """Bake any per-pixel grading node chain into a standard .cube 3D LUT with explicit space metadata."""
     return export_cube_lut(
         output_cube_path,
         nodes,
         size=size,
         title=title,
+        working_space=working_space,
+        input_space=input_space,
+        output_space=output_space,
     )
 
 

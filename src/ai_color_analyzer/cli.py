@@ -86,7 +86,7 @@ def _format_markdown_summary(data: dict[str, Any]) -> str:
 
 
 def _add_common_analysis_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--max-dim", type=int, default=1024, help="Max edge resolution for sampling (0 = original)")
+    parser.add_argument("--max-dim", type=int, default=0, help="Max edge resolution for sampling (default: 0 = native full-res)")
     parser.add_argument("--sections", type=str, default="all", help="Comma-separated: scopes,warper,histogram,palette or all")
     parser.add_argument("--detail", choices=["standard", "compact"], default="standard", help="Compact omits large 2D/bin arrays to save tokens")
     parser.add_argument("--warper-grid", type=int, default=6, help="Color Warper grid size (default: 6)")
@@ -139,7 +139,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--target", help="Optional target image path for dual-image comparison report")
     p_rep.add_argument("--out", "-o", default="color_report.html", help="Output HTML path")
     p_rep.add_argument("--open", action="store_true", help="Open the HTML report in default browser")
-    p_rep.add_argument("--max-dim", type=int, default=1024)
+    p_rep.add_argument("--max-dim", type=int, default=0)
     p_rep.add_argument("--warper-grid", type=int, default=6)
     p_rep.add_argument("--warper-pivot", type=float, default=0.0)
     p_rep.add_argument("--warper-space", choices=["hsv", "oklab"], default="hsv")
@@ -154,11 +154,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     # 5. grade (render image + optional .cube LUT)
     p_gr = sub.add_parser("grade", help="Apply DaVinci-native grading node chain JSON and render image (and optional .cube LUT).")
-    p_gr.add_argument("image", help="Input image path")
+    p_gr.add_argument("image", help="Input raster or camera RAW image path")
     p_gr.add_argument("--spec", "-s", required=True, help="JSON file with {\"nodes\": [...], \"post_effects\": {...}}")
     p_gr.add_argument("--out", "-o", required=True, help="Output graded image path")
+    p_gr.add_argument("--working-space", choices=["srgb_display", "linear_srgb", "dwg_intermediate"], default="srgb_display")
+    p_gr.add_argument("--output-space", choices=["srgb_display", "linear_srgb", "dwg_intermediate"], default="srgb_display")
     p_gr.add_argument("--cube", help="Optional output .cube 3D LUT path")
     p_gr.add_argument("--lut-size", type=int, default=33, help="3D LUT lattice size (default: 33)")
+    p_gr.add_argument("--lut-input-space", choices=["srgb_display", "linear_srgb", "dwg_intermediate"], default="srgb_display")
     p_gr.add_argument("--quality", type=int, default=95, help="JPEG/WEBP quality (default: 95)")
 
     # 6. export-lut (bake .cube LUT only)
@@ -167,6 +170,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_lut.add_argument("--out", "-o", required=True, help="Output .cube file path")
     p_lut.add_argument("--size", type=int, default=33, help="3D LUT lattice size (default: 33)")
     p_lut.add_argument("--title", default="AI Color Scope Grade", help="LUT title")
+    p_lut.add_argument("--working-space", choices=["srgb_display", "linear_srgb", "dwg_intermediate"], default="srgb_display")
+    p_lut.add_argument("--input-space", choices=["srgb_display", "linear_srgb", "dwg_intermediate"], default="srgb_display")
+    p_lut.add_argument("--output-space", choices=["srgb_display", "linear_srgb", "dwg_intermediate"], default="srgb_display")
 
     return parser
 
@@ -247,6 +253,8 @@ def main(argv: list[str] | None = None) -> int:
             args.image,
             args.out,
             nodes,
+            working_space=args.working_space,
+            output_space=args.output_space,
             post_effects=post_effects,
             quality=args.quality,
         )
@@ -255,6 +263,9 @@ def main(argv: list[str] | None = None) -> int:
                 args.cube,
                 nodes,
                 size=args.lut_size,
+                working_space=args.working_space,
+                input_space=args.lut_input_space,
+                output_space=args.output_space,
                 post_effects=post_effects,
             )
         print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -269,6 +280,9 @@ def main(argv: list[str] | None = None) -> int:
             nodes,
             size=args.size,
             title=args.title,
+            working_space=args.working_space,
+            input_space=args.input_space,
+            output_space=args.output_space,
             post_effects=post_effects,
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))

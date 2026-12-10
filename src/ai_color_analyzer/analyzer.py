@@ -2,16 +2,14 @@
 
 from __future__ import annotations
 
-import base64
-import io
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PIL import Image, ImageOps
 
-from .color_math import compute_rec709_luma, srgb_to_hsv, srgb_to_xyz, xyz_to_xy_uv
+from .color_math import compute_rec709_luma, srgb_to_xyz, xyz_to_xy_uv
 from .histogram import analyze_histogram, compute_histogram_256
+from .media_io import load_image, make_preview_thumbnail_data_url
 from .palette import (
     analyze_palette_harmony,
     analyze_zones_and_tone,
@@ -28,39 +26,11 @@ from .warper import analyze_color_warper, compute_warper_scatter_bins
 ALL_SECTIONS = ("scopes", "warper", "histogram", "palette")
 
 
-def load_image_rgb(image_path: str | Path, max_dim: int = 1024) -> tuple[np.ndarray, dict[str, Any]]:
-    """Load an image as normalized sRGB float64 array (H, W, 3) in [0, 1].
-    Handles EXIF orientation and optional downsampling for fast statistical analysis.
+def load_image_rgb(image_path: str | Path, max_dim: int = 0) -> tuple[np.ndarray, dict[str, Any]]:
+    """Load raster or camera RAW image as normalized sRGB float64 array (H, W, 3) in [0, 1].
+    Default max_dim=0 preserves full native resolution for accurate pixel analytics.
     """
-    p = Path(image_path)
-    if not p.exists():
-        raise FileNotFoundError(f"Image not found: {p}")
-
-    with Image.open(p) as img:
-        img = ImageOps.exif_transpose(img)
-        orig_w, orig_h = img.size
-        orig_mode = img.mode
-        rgb_img = img.convert("RGB")
-
-        if max_dim > 0 and max(orig_w, orig_h) > max_dim:
-            scale = max_dim / float(max(orig_w, orig_h))
-            new_w = max(1, int(round(orig_w * scale)))
-            new_h = max(1, int(round(orig_h * scale)))
-            rgb_img = rgb_img.resize((new_w, new_h), Image.Resampling.BILINEAR)
-        else:
-            new_w, new_h = orig_w, orig_h
-
-        arr = np.asarray(rgb_img, dtype=np.float64) / 255.0
-
-    meta = {
-        "file_name": p.name,
-        "file_path": str(p.resolve()),
-        "original_resolution": [orig_w, orig_h],
-        "original_mode": orig_mode,
-        "analyzed_resolution": [new_w, new_h],
-        "pixel_count_analyzed": int(new_w * new_h),
-    }
-    return arr, meta
+    return load_image(image_path, max_dim=max_dim, working_space="srgb_display", dtype=np.float64)
 
 
 def _build_visual_payload(
@@ -71,12 +41,8 @@ def _build_visual_payload(
     """Build compact 2D density matrices + thumbnail for the interactive HTML viewer."""
     h_img, w_img, _ = rgb.shape
 
-    # 1. Embedded preview thumbnail (base64 JPEG)
-    thumb_pil = Image.fromarray(np.clip(np.round(rgb * 255.0), 0, 255).astype(np.uint8))
-    thumb_pil.thumbnail((560, 560), Image.Resampling.LANCZOS)
-    buf = io.BytesIO()
-    thumb_pil.save(buf, format="JPEG", quality=85)
-    thumb_b64 = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    # 1. Embedded preview thumbnail (base64 JPEG — downsampled strictly for visual inspection)
+    thumb_b64 = make_preview_thumbnail_data_url(rgb, max_edge=560, quality=85)
 
     # 2. Luma Waveform 2D matrix (64 rows [0..1] x 128 cols [left..right])
     luma = np.clip(compute_rec709_luma(rgb), 0.0, 1.0)
@@ -139,7 +105,7 @@ def _build_visual_payload(
 
 
 def _compact_report(result: dict[str, Any]) -> dict[str, Any]:
-    """Strip large 2D/bin arrays and redundant fields for ultra-low-token AI consumption."""
+    """Strip large 2D/bin arrays and secondary fields while preserving identical JSON Schema keys."""
     if "scopes" in result:
         sc = result["scopes"]
         sc["luma_waveform"].pop("spatial_horizontal_profile", None)
@@ -155,18 +121,7 @@ def _compact_report(result: dict[str, Any]) -> dict[str, Any]:
     if "color_warper" in result:
         wp = result["color_warper"]
         for pkey in ("chroma_luma_plane_a", "chroma_luma_plane_b"):
-            plane = wp[pkey]
-            plane.pop("density_grid_pct", None)
-            plane["luma_trajectory"] = [
-                {
-                    "band": pt["luma_band"],
-                    "pct": pt["pixel_pct"],
-                    "mean": pt["mean_offset"],
-                    "p10": pt["p10_offset"],
-                    "p90": pt["p90_offset"],
-                }
-                for pt in plane["luma_trajectory"]
-            ]
+            wp[pkey].pop("density_grid_pct", None)
         wp["hue_saturation_spiderweb"].pop("density_matrix_pct", None)
     if "histogram" in result:
         for ch in ("luma", "red", "green", "blue"):
@@ -174,19 +129,9 @@ def _compact_report(result: dict[str, Any]) -> dict[str, Any]:
                 result["histogram"][ch].pop("bins_pct", None)
     if "palette_and_tone" in result:
         pt = result["palette_and_tone"]
-        pt["dominant_colors"] = [
-            {
-                "rank": c["rank"],
-                "hex": c["hex"],
-                "pct": c["ratio_pct"],
-                "hsb": c["hsb"],
-                "lab": c["cielab"],
-            }
-            for c in pt["dominant_colors"]
-        ]
-        tz = pt["tone_and_zones"]
-        if "zones_9" in tz:
-            tz["zones_9_pct"] = [z["pixel_pct"] for z in tz.pop("zones_9")]
+        for c in pt["dominant_colors"]:
+            for k in ("rgb", "hsl", "oklab", "pixel_count"):
+                c.pop(k, None)
     return result
 
 
@@ -216,7 +161,7 @@ def _summarize_report(report: dict[str, Any]) -> dict[str, Any]:
 def analyze_image(
     image_path: str | Path,
     *,
-    max_dim: int = 1024,
+    max_dim: int = 0,
     sections: list[str] | tuple[str, ...] | None = None,
     warper_grid: int = 6,
     warper_pivot_deg: float = 0.0,
@@ -257,8 +202,9 @@ def analyze_image(
         result["histogram"] = analyze_histogram(rgb, bins=histogram_bins)
 
     if "palette" in selected:
+        luma = np.clip(compute_rec709_luma(rgb), 0.0, 1.0)
         dominant = extract_dominant_colors_mmcq(rgb, count=palette_count)
-        zones_tone = analyze_zones_and_tone(rgb)
+        zones_tone = analyze_zones_and_tone(rgb, luma=luma)
         harmony = analyze_palette_harmony(dominant)
         result["palette_and_tone"] = {
             "dominant_colors": dominant,
@@ -424,7 +370,7 @@ def compare_images(
     reference_path: str | Path,
     target_path: str | Path,
     *,
-    max_dim: int = 1024,
+    max_dim: int = 0,
     sections: list[str] | tuple[str, ...] | None = None,
     warper_grid: int = 6,
     warper_pivot_deg: float = 0.0,
