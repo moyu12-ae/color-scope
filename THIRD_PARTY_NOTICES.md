@@ -17,8 +17,7 @@
 6. **FFmpeg** *(optional external CLI executable invoked via `subprocess` in `renderer.py`)* — LGPL-2.1+ / GPL  
    Optional 2x2 broadcast scope quad PNG rendering (`waveform`, `vectorscope`, `ciescope`). Not bundled or statically linked.
 
-## Conceptual Inspiration
+## Technical Standards & Color Science References
 
-- **[qingshangongzai/Color_Card](https://github.com/qingshangongzai/Color_Card)** (GPL-3.0): Conceptual inspiration for MMCQ dominant swatches, Ansel Adams 9-zone tonal classification, and harmony reporting. All code in `color-scope` was implemented independently from scratch under the MIT License without copying GPL source code.
 - **Blackmagic Design — DaVinci Wide Gamut / DaVinci Intermediate**: Transfer function and chromaticity primaries implemented from Blackmagic Design's published technical specification.
 - **Björn Ottosson — Oklab**: Perceptual color space matrices used in objective Oklab analysis and Color Warper projections.

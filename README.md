@@ -138,8 +138,7 @@ uv run pytest
 
 ## 开源协议与致谢
 
-本项目以 **[MIT License](LICENSE)** 开源发布，第三方依赖许可与设计灵感致谢详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)：
+本项目以 **[MIT License](LICENSE)** 开源发布，第三方开源依赖与技术致谢详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)：
 - **OpenColorIO** (`BSD-3-Clause`) — 原生 Primary / RGB Curves / Hue Curves / Matrix 数学后端
 - **NumPy** (`BSD-3-Clause`) / **Pillow** (`HPND`) / **rawpy** (`MIT`, LibRaw) / **MCP Python SDK** (`MIT`)
 - **FFmpeg** (`LGPL/GPL`) — 可选 2x2 示波器监控 PNG 渲染
-- **概念致谢**：参考了 [qingshangongzai/Color_Card](https://github.com/qingshangongzai/Color_Card) 的配色卡片与分区影调思路，以及《体验引擎：游戏设计全景探秘》中的“优雅（Elegance）”工程设计原则。
