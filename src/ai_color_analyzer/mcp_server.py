@@ -202,9 +202,11 @@ def grade_image_nodes(
     - `"srgb_display"`: Display-referred sRGB gamma (unclipped intermediate float32)
     - `"linear_srgb"`: Scene-linear Rec.709/sRGB primaries (ideal for camera RAW)
     - `"dwg_intermediate"`: DaVinci Wide Gamut / DaVinci Intermediate log curve
+    - `"acescct"`: Academy ACES AP1 / ACEScct log curve
 
     Supported node types in `nodes`:
     - `wb`: {"type": "wb", "temp_shift": -100..100, "tint_shift": -100..100} (or rg_gain/bg_gain)
+    - `subtractive`: {"type": "subtractive", "density": -1..2, "cyan": 0, "magenta": 0, "yellow": 0, "printer_points": [r,g,b], "preserve_luma": false}
     - `primaries`: OCIO GradingPrimary (style="video"|"lin"|"log", exposure, contrast, pivot, saturation, lift, gamma, gain, offset)
     - `rgb_curves`: OCIO B-Spline curves (style, master/red/green/blue as [[x,y], ...] in 0..1)
     - `hue_curves`: OCIO 8 Hue Curves (hue_hue: [[deg, delta_deg]], hue_sat/hue_lum: [[deg, scale]], lum_sat/sat_sat/lum_lum/sat_lum: [[x,y]])

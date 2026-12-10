@@ -142,11 +142,12 @@ def test_unclipped_linear_workspace_headroom_and_cube_metadata(tmp_path: Path) -
     from ai_color_analyzer.color_math import convert_color_space
     from ai_color_analyzer.grader import apply_node_chain, export_cube_lut
 
-    # Verify round-trip unclipped HDR headroom across DWG Intermediate
+    # Verify round-trip unclipped HDR headroom across DWG Intermediate and ACEScct
     hdr_in = np.array([[2.5, 1.2, 0.18]], dtype=np.float64)
-    dwg = convert_color_space(hdr_in, "linear_srgb", "dwg_intermediate", clip_output=False)
-    back = convert_color_space(dwg, "dwg_intermediate", "linear_srgb", clip_output=False)
-    assert np.allclose(hdr_in, back, atol=1e-5)
+    for space in ("dwg_intermediate", "acescct"):
+        encoded = convert_color_space(hdr_in, "linear_srgb", space, clip_output=False)
+        back = convert_color_space(encoded, space, "linear_srgb", clip_output=False)
+        assert np.allclose(hdr_in, back, atol=1e-5)
 
     # Boost exposure +2 stops then recover -2 stops in linear_srgb; bright highlights (>1.0 after node 1) must not clip
     ramp = np.array([[0.2, 0.2, 0.2], [0.6, 0.6, 0.6], [0.9, 0.9, 0.9]], dtype=np.float32)
@@ -179,3 +180,61 @@ def test_unclipped_linear_workspace_headroom_and_cube_metadata(tmp_path: Path) -
     assert "# INPUT_SPACE: dwg_intermediate" in cube_txt
     assert "# WORKING_SPACE: dwg_intermediate" in cube_txt
     assert "# OUTPUT_SPACE: dwg_intermediate" in cube_txt
+
+
+def test_subtractive_density_cmy_and_acescct_lut(tmp_path: Path) -> None:
+    from ai_color_analyzer.grader import apply_node_chain, export_cube_lut, grade_image
+
+    # 1. Optical density darkens vivid colors without altering neutral gray
+    pixels = np.array(
+        [
+            [0.18, 0.18, 0.18],  # pure neutral gray
+            [0.75, 0.25, 0.04],  # vivid orange
+        ],
+        dtype=np.float32,
+    )
+    dense_out = apply_node_chain(
+        pixels,
+        [{"type": "subtractive", "density": 0.8}],
+        working_space="linear_srgb",
+        input_space="linear_srgb",
+        output_space="linear_srgb",
+        clip_output=False,
+    )
+    assert np.allclose(dense_out[0], pixels[0], atol=1e-6)  # Neutral gray invariance
+    assert np.mean(dense_out[1]) < np.mean(pixels[1]) * 0.65  # Saturated color absorbs light
+
+    # 2. CMY filtration & Cineon printer points in linear light
+    pp_out = apply_node_chain(
+        np.array([[0.25, 0.25, 0.25]], dtype=np.float32),
+        [{"type": "subtractive", "printer_points": [12.0, 0.0, 0.0], "yellow": 1.0}],
+        working_space="linear_srgb",
+        input_space="linear_srgb",
+        output_space="linear_srgb",
+        clip_output=False,
+    )
+    # +12 R printer points => 2^1 = 2x R (0.5), G unchanged (0.25), +1 yellow filter => 2^-1 = 0.5x B (0.125)
+    assert np.allclose(pp_out[0], [0.5, 0.25, 0.125], atol=1e-5)
+
+    # 3. ACEScct end-to-end grading + .cube baking
+    src = _make_sample_image(tmp_path / "src_acct.png")
+    out_img = tmp_path / "graded_acct.jpg"
+    out_cube = tmp_path / "grade_acct.cube"
+    nodes = [
+        {"type": "subtractive", "density": 0.45, "yellow": 0.15},
+        {"type": "primaries", "contrast": 1.08},
+    ]
+    gr = grade_image(src, out_img, nodes, working_space="acescct")
+    assert gr["working_space"] == "acescct"
+    assert out_img.exists()
+
+    lut = export_cube_lut(
+        out_cube,
+        nodes,
+        size=17,
+        working_space="acescct",
+        input_space="srgb_display",
+        output_space="srgb_display",
+    )
+    assert lut["working_space"] == "acescct"
+    assert "# WORKING_SPACE: acescct" in out_cube.read_text(encoding="utf-8")

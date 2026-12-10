@@ -45,6 +45,7 @@ _WORKSPACE_DEFAULT_OCIO_STYLE = {
     "srgb_display": "video",
     "linear_srgb": "lin",
     "dwg_intermediate": "log",
+    "acescct": "log",
 }
 
 _STYLE_TO_EXEC_SPACE = {
@@ -147,6 +148,64 @@ def _interpolate_sparse_periodic(anchors: list[tuple[float, float]], base_val: f
 
 
 # ==================== Node Executors ====================
+
+
+def _apply_subtractive_node(arr: np.ndarray, node: dict[str, Any], *, working_space: str) -> np.ndarray:
+    """Orthogonal optical subtractive density & CMY/printer-point filtration in unclipped linear light.
+
+    Supports:
+    - density: Beer-Lambert chromatic absorption (-1.0..+2.0). Neutral grays (cmax == cmin) remain untouched.
+    - cyan / magenta / yellow: subtractive filtration stops (2^-c, 2^-m, 2^-y).
+    - printer_points: Cineon 12-pts/stop RGB log exposure shifts ([r, g, b] or scalar).
+    - preserve_luma: if True, luminance-normalizes CMY/printer gains while preserving density absorption.
+    """
+    density = float(node.get("density", 0.0))
+    cyan = float(node.get("cyan", 0.0))
+    magenta = float(node.get("magenta", 0.0))
+    yellow = float(node.get("yellow", 0.0))
+    pts = node.get("printer_points")
+    preserve_luma = bool(node.get("preserve_luma", False))
+
+    if pts is None:
+        pr, pg, pb = 0.0, 0.0, 0.0
+    elif isinstance(pts, (int, float)):
+        pr = pg = pb = float(pts)
+    else:
+        pr, pg, pb = float(pts[0]), float(pts[1]), float(pts[2])
+
+    lin = (
+        arr
+        if working_space == "linear_srgb"
+        else convert_color_space(arr, working_space, "linear_srgb", clip_output=False).astype(np.float32)
+    )
+
+    if any(v != 0.0 for v in (cyan, magenta, yellow, pr, pg, pb)):
+        gains = np.array(
+            [
+                2.0 ** (-cyan + pr / 12.0),
+                2.0 ** (-magenta + pg / 12.0),
+                2.0 ** (-yellow + pb / 12.0),
+            ],
+            dtype=np.float32,
+        )
+        if preserve_luma:
+            norm = float(0.2126 * gains[0] + 0.7152 * gains[1] + 0.0722 * gains[2])
+            if norm > 1e-6:
+                gains = gains / norm
+        lin = (lin * gains[None, :]).astype(np.float32, copy=False)
+
+    if density != 0.0:
+        lin_pos = np.maximum(lin, 0.0)
+        cmax = np.max(lin_pos, axis=-1)
+        cmin = np.min(lin_pos, axis=-1)
+        purity = np.where(cmax > 1e-6, (cmax - cmin) / np.maximum(cmax, 1e-6), 0.0)
+        exponent = np.clip(-density * 0.9 * (purity ** 1.2), -6.0, 2.5)
+        atten = np.exp(exponent).astype(np.float32)
+        lin = (lin * atten[:, None]).astype(np.float32, copy=False)
+
+    if working_space == "linear_srgb":
+        return lin.astype(np.float32, copy=False)
+    return convert_color_space(lin, "linear_srgb", working_space, clip_output=False).astype(np.float32)
 
 
 def _apply_wb_node(arr: np.ndarray, node: dict[str, Any], *, working_space: str) -> np.ndarray:
@@ -403,6 +462,9 @@ def apply_node_chain(
         if ntype == "wb":
             arr = _apply_wb_node(arr, node, working_space=working_space)
             i += 1
+        elif ntype == "subtractive":
+            arr = _apply_subtractive_node(arr, node, working_space=working_space)
+            i += 1
         elif ntype == "hsl":
             arr = _apply_hsl_node(arr, node, working_space=working_space)
             i += 1
@@ -434,7 +496,10 @@ def apply_node_chain(
                 j += 1
 
             proc = _RAW_CONFIG.getProcessor(group).getDefaultCPUProcessor()
-            exec_space = _STYLE_TO_EXEC_SPACE.get(batch_style, working_space)
+            if batch_style == "log" and working_space in ("dwg_intermediate", "acescct"):
+                exec_space = working_space
+            else:
+                exec_space = _STYLE_TO_EXEC_SPACE.get(batch_style, working_space)
             if exec_space == working_space:
                 work = np.ascontiguousarray(arr, dtype=np.float32)
                 proc.applyRGB(work)
@@ -528,19 +593,37 @@ def grade_image(
     dst = Path(output_path).resolve()
     dst.parent.mkdir(parents=True, exist_ok=True)
 
-    # Decode directly into linear_srgb for RAW or when linear_srgb/dwg_intermediate is requested
-    io_space = "linear_srgb" if working_space in ("linear_srgb", "dwg_intermediate") else "srgb_display"
+    # Decode directly into linear_srgb for RAW or when scene/log working spaces are requested
+    io_space = "linear_srgb" if working_space in ("linear_srgb", "dwg_intermediate", "acescct") else "srgb_display"
     arr, meta = load_image(src, max_dim=0, working_space=io_space, dtype=np.float32)
     h, w, _ = arr.shape
 
-    graded_flat = apply_node_chain(
-        arr.reshape(-1, 3),
-        nodes,
-        working_space=working_space,
-        input_space=io_space,
-        output_space=output_space,
-        clip_output=True,
-    )
+    flat = arr.reshape(-1, 3)
+    n_px = len(flat)
+    chunk_size = 4_000_000
+    if n_px > chunk_size:
+        out_chunks = []
+        for start in range(0, n_px, chunk_size):
+            out_chunks.append(
+                apply_node_chain(
+                    flat[start : start + chunk_size],
+                    nodes,
+                    working_space=working_space,
+                    input_space=io_space,
+                    output_space=output_space,
+                    clip_output=True,
+                )
+            )
+        graded_flat = np.concatenate(out_chunks, axis=0)
+    else:
+        graded_flat = apply_node_chain(
+            flat,
+            nodes,
+            working_space=working_space,
+            input_space=io_space,
+            output_space=output_space,
+            clip_output=True,
+        )
     graded_hwc = graded_flat.reshape(h, w, 3)
     graded_hwc = _apply_post_effects(graded_hwc, post_effects)
 
