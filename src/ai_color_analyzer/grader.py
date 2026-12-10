@@ -771,7 +771,6 @@ def grade_image(
     if meta["is_raw"]:
         out_info["raw_highlight_mode"] = raw_highlight_mode
         out_info["out_of_srgb_gamut_pct"] = meta.get("out_of_srgb_gamut_pct", 0.0)
-        out_info["headroom_pixels_pct"] = meta.get("headroom_pixels_pct", 0.0)
         out_info["raw_peak_linear"] = meta.get("raw_peak_linear", 1.0)
     return out_info
 

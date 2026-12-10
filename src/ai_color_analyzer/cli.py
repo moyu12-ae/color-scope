@@ -96,9 +96,9 @@ def _add_common_analysis_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--histogram-bins", type=int, default=16, help="Histogram bin count for AI JSON")
     parser.add_argument(
         "--raw-highlight",
-        choices=["blend", "headroom", "clip", "ignore"],
+        choices=["blend", "reconstruct", "clip", "ignore"],
         default="blend",
-        help="LibRaw highlight recovery mode (headroom preserves +2 EV unclipped float highlights)",
+        help="LibRaw highlight recovery mode (blend=smooth neutral roll-off, reconstruct=wavelet highlight recovery)",
     )
 
 
@@ -168,9 +168,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_gr.add_argument("--bit-depth", type=int, choices=[8, 16], default=None, help="Output bit depth (default: 16 for TIFF, 8 otherwise)")
     p_gr.add_argument(
         "--raw-highlight",
-        choices=["blend", "headroom", "clip", "ignore"],
+        choices=["blend", "reconstruct", "clip", "ignore"],
         default="blend",
-        help="LibRaw highlight mode (default: blend; headroom preserves +2 EV unclipped highlights)",
+        help="LibRaw highlight recovery mode (default: blend; reconstruct=wavelet recovery)",
     )
     p_gr.add_argument("--cube", help="Optional output .cube 3D LUT path")
     p_gr.add_argument("--lut-size", type=int, default=33, help="3D LUT lattice size (default: 33)")

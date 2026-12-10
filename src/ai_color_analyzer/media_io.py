@@ -53,9 +53,9 @@ RAW_EXTENSIONS: frozenset[str] = frozenset(
 
 _RAW_HIGHLIGHT_MODES = {
     "blend": rawpy.HighlightMode.Blend,
+    "reconstruct": rawpy.HighlightMode.ReconstructDefault,
     "clip": rawpy.HighlightMode.Clip,
     "ignore": rawpy.HighlightMode.Ignore,
-    "headroom": rawpy.HighlightMode.Ignore,
 }
 
 # Single-slot cache for decoded linear ACES AP0 RAW float32 arrays + stats
@@ -93,7 +93,7 @@ def _decode_raw_aces_ap0(
     *,
     raw_highlight_mode: str = "blend",
 ) -> tuple[np.ndarray, dict[str, Any]]:
-    """Decode camera RAW to linear ACES AP0 float32 preserving wide-gamut & optional +2 EV headroom."""
+    """Decode camera RAW to linear ACES AP0 float32 with highlight recovery & true gamut metrics."""
     if raw_highlight_mode not in _RAW_HIGHLIGHT_MODES:
         raise ValueError(
             f"Unsupported raw_highlight_mode={raw_highlight_mode!r}; choose from {tuple(_RAW_HIGHLIGHT_MODES)}"
@@ -107,34 +107,25 @@ def _decode_raw_aces_ap0(
         return _RAW_CACHE[cache_key]
 
     hm = _RAW_HIGHLIGHT_MODES[raw_highlight_mode]
-    is_headroom = raw_highlight_mode == "headroom"
-    bright_scale = 0.25 if is_headroom else 1.0
-    post_kwargs: dict[str, Any] = {
-        "use_camera_wb": True,
-        "no_auto_bright": True,
-        "output_bps": 16,
-        "output_color": rawpy.ColorSpace.ACES,
-        "gamma": (1, 1),
-        "highlight_mode": hm,
-    }
-    if is_headroom:
-        # Allocate 2 EV highlight headroom inside 16-bit demosaic output before scaling back to float32
-        post_kwargs["bright"] = bright_scale
-
     with rawpy.imread(str(p)) as raw:
-        rgb16 = raw.postprocess(**post_kwargs)
+        rgb16 = raw.postprocess(
+            use_camera_wb=True,
+            no_auto_bright=True,
+            output_bps=16,
+            output_color=rawpy.ColorSpace.ACES,
+            gamma=(1, 1),
+            highlight_mode=hm,
+        )
 
-    inv_scale = float(1.0 / (65535.0 * bright_scale))
-    ap0_f32 = rgb16.astype(np.float32) * np.float32(inv_scale)
+    ap0_f32 = rgb16.astype(np.float32) * np.float32(1.0 / 65535.0)
 
-    # Estimate wide-gamut, highlight headroom, and true native ACES AP0 CIE 1931 xy via fast stride sample
+    # Estimate wide-gamut boundary pixels and native ACES AP0 CIE 1931 xy via fast stride sample
     flat = ap0_f32.reshape(-1, 3)
     step = max(1, len(flat) // 250_000)
     sample_ap0 = flat[::step]
     sample_lin709 = sample_ap0 @ _AP0_TO_LINEAR_SRGB.astype(np.float32).T
     oob_mask = (np.min(sample_lin709, axis=1) < -0.001) | (np.max(sample_lin709, axis=1) > 1.001)
     oob_pct = round(float(np.mean(oob_mask) * 100.0), 2)
-    headroom_pct = round(float(np.mean(np.max(sample_ap0, axis=1) > 1.001) * 100.0), 3)
     peak_linear = round(float(np.max(ap0_f32)), 4)
 
     xyz_s = np.maximum(sample_lin709, 0.0) @ _SRGB_TO_XYZ.astype(np.float32).T
@@ -148,7 +139,6 @@ def _decode_raw_aces_ap0(
 
     raw_stats: dict[str, Any] = {
         "out_of_srgb_gamut_pct": oob_pct,
-        "headroom_pixels_pct": headroom_pct,
         "raw_peak_linear": peak_linear,
         "raw_cie1931_xy": raw_xy,
     }
@@ -306,7 +296,7 @@ def load_image(
     if raw_flag:
         ap0_f32, raw_stats = _decode_raw_aces_ap0(p, raw_highlight_mode=raw_highlight_mode)
         orig_h, orig_w, _ = ap0_f32.shape
-        orig_mode = "RAW_16_ACES_HEADROOM" if raw_highlight_mode == "headroom" else "RAW_16_ACES"
+        orig_mode = "RAW_16_ACES"
         source_space = "aces_ap0"
         bit_depth = 16
         arr = ap0_f32.astype(dtype, copy=False)

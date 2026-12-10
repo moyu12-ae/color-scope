@@ -65,7 +65,7 @@ def analyze_image_colors(
         warper_space: Color Warper coordinate space ("hsv" or "oklab").
         palette_count: Number of MMCQ dominant colors to extract (default 6).
         histogram_bins: Number of histogram bins per channel (default 16).
-        raw_highlight_mode: Camera RAW highlight recovery ("blend", "headroom" for +2 EV unclipped float32, "clip", "ignore").
+        raw_highlight_mode: Camera RAW highlight recovery ("blend", "reconstruct", "clip", "ignore").
     """
     return analyze_image(
         image_path,
@@ -109,7 +109,7 @@ def compare_image_colors(
         warper_pivot_deg: Color Warper pivot angle in degrees.
         warper_space: Color Warper coordinate space ("hsv" or "oklab").
         palette_count: Number of dominant colors per image.
-        raw_highlight_mode: Camera RAW highlight recovery ("blend", "headroom", "clip", "ignore").
+        raw_highlight_mode: Camera RAW highlight recovery ("blend", "reconstruct", "clip", "ignore").
     """
     return compare_images(
         reference_path,
@@ -237,7 +237,7 @@ def grade_image_nodes(
     - `vignette`: {"amount": -0.3, "midpoint": 0.5, "feather": 0.5}
     - `film_grain`: {"amount": 0.08, "size": 1.5, "seed": 42}
 
-    `raw_highlight_mode` (camera RAW only): `"blend"` (default), `"headroom"` (+2 EV unclipped float32), `"clip"`, `"ignore"`.
+    `raw_highlight_mode` (camera RAW only): `"blend"` (default), `"reconstruct"` (wavelet LCH recovery), `"clip"`, `"ignore"`.
     """
     res = grade_image(
         image_path,
