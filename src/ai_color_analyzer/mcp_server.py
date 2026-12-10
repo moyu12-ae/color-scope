@@ -202,12 +202,16 @@ def grade_image_nodes(
     lut_size: int = 33,
     lut_title: str = "AI Color Scope Grade",
     quality: int = 95,
+    bit_depth: int | None = None,
+    raw_highlight_mode: str = "blend",
 ) -> dict[str, Any]:
     """Apply a DaVinci-native grading node chain to a raster or RAW image and optionally bake a .cube 3D LUT.
 
     Color working spaces (`working_space`, `output_space`, `lut_input_space`):
     - `"srgb_display"`: Display-referred sRGB gamma (unclipped intermediate float32)
-    - `"linear_srgb"`: Scene-linear Rec.709/sRGB primaries (ideal for camera RAW)
+    - `"display_p3"`: Wide-gamut Display P3 (D65) output/working space
+    - `"linear_srgb"`: Scene-linear Rec.709/sRGB primaries (unclipped wide-gamut values preserved)
+    - `"aces_ap0"`: Academy ACES2065-1 AP0 linear (full camera sensor wide gamut)
     - `"dwg_intermediate"`: DaVinci Wide Gamut / DaVinci Intermediate log curve
     - `"acescct"`: Academy ACES AP1 / ACEScct log curve
 
@@ -235,6 +239,8 @@ def grade_image_nodes(
         output_space=output_space,
         post_effects=post_effects,
         quality=quality,
+        bit_depth=bit_depth,
+        raw_highlight_mode=raw_highlight_mode,
     )
     if output_cube_path:
         res["cube_lut"] = export_cube_lut(

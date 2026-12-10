@@ -17,12 +17,13 @@ from PIL import Image
 from .color_math import (
     _SRGB_TO_XYZ,
     VALID_COLOR_SPACES,
+    compress_gamut_aces13,
     compute_rec709_luma,
     convert_color_space,
     srgb_to_hsl,
     srgb_to_hsv,
 )
-from .media_io import load_image
+from .media_io import is_raw_file, load_image, save_image
 
 # Standard 8 Lightroom HSL anchor hues in degrees
 _LR_HSL_BANDS: list[tuple[str, float]] = [
@@ -44,7 +45,9 @@ _OCIO_STYLES = {
 
 _WORKSPACE_DEFAULT_OCIO_STYLE = {
     "srgb_display": "video",
+    "display_p3": "video",
     "linear_srgb": "lin",
+    "aces_ap0": "lin",
     "dwg_intermediate": "log",
     "acescct": "log",
 }
@@ -623,6 +626,10 @@ def apply_node_chain(
             proc = _RAW_CONFIG.getProcessor(group).getDefaultCPUProcessor()
             if batch_style == "log" and working_space in ("dwg_intermediate", "acescct"):
                 exec_space = working_space
+            elif batch_style == "lin" and working_space in ("linear_srgb", "aces_ap0"):
+                exec_space = working_space
+            elif batch_style == "video" and working_space in ("srgb_display", "display_p3"):
+                exec_space = working_space
             else:
                 exec_space = _STYLE_TO_EXEC_SPACE.get(batch_style, working_space)
             if exec_space == working_space:
@@ -707,8 +714,10 @@ def grade_image(
     output_space: str = "srgb_display",
     post_effects: dict[str, Any] | None = None,
     quality: int = 95,
+    bit_depth: int | None = None,
+    raw_highlight_mode: str = "blend",
 ) -> dict[str, Any]:
-    """Apply a grading node chain to a raster or camera RAW image in a unified working space."""
+    """Apply a grading node chain to a raster or camera RAW image in a unified wide-gamut working space."""
     if working_space not in VALID_COLOR_SPACES:
         raise ValueError(f"Unsupported working_space={working_space!r}; choose from {VALID_COLOR_SPACES}")
     if output_space not in VALID_COLOR_SPACES:
@@ -718,9 +727,15 @@ def grade_image(
     dst = Path(output_path).resolve()
     dst.parent.mkdir(parents=True, exist_ok=True)
 
-    # Decode directly into linear_srgb for RAW or when scene/log working spaces are requested
-    io_space = "linear_srgb" if working_space in ("linear_srgb", "dwg_intermediate", "acescct") else "srgb_display"
-    arr, meta = load_image(src, max_dim=0, working_space=io_space, dtype=np.float32)
+    # Decode camera RAW directly from ACES AP0 into working_space (preserving full sensor gamut without sRGB clipping)
+    io_space = working_space if is_raw_file(src) else "srgb_display"
+    arr, meta = load_image(
+        src,
+        max_dim=0,
+        working_space=io_space,
+        dtype=np.float32,
+        raw_highlight_mode=raw_highlight_mode,
+    )
     h, w, _ = arr.shape
 
     flat = arr.reshape(-1, 3)
@@ -752,34 +767,30 @@ def grade_image(
     graded_hwc = graded_flat.reshape(h, w, 3)
     graded_hwc = _apply_post_effects(graded_hwc, post_effects)
 
-    # Ensure display encoding for 8-bit PNG/JPEG output
-    if output_space != "srgb_display":
-        display_hwc = convert_color_space(graded_hwc, output_space, "srgb_display", clip_output=True)
+    # Keep Display P3 / sRGB display outputs directly; map scene/log outputs to srgb_display for file writing
+    if output_space not in ("srgb_display", "display_p3"):
+        file_hwc = convert_color_space(graded_hwc, output_space, "srgb_display", clip_output=True, gamut_compress=True)
     else:
-        display_hwc = graded_hwc
+        file_hwc = graded_hwc
 
-    out_u8 = np.clip(np.round(display_hwc * 255.0), 0, 255).astype(np.uint8)
-    out_img = Image.fromarray(out_u8, mode="RGB")
+    written_bit_depth = save_image(dst, file_hwc, quality=quality, bit_depth=bit_depth)
 
-    ext = dst.suffix.lower()
-    if ext in (".jpg", ".jpeg"):
-        out_img.save(dst, format="JPEG", quality=quality, subsampling=0)
-    elif ext == ".webp":
-        out_img.save(dst, format="WEBP", quality=quality)
-    else:
-        out_img.save(dst)
-
-    return {
+    out_info: dict[str, Any] = {
         "source": str(src),
         "output": str(dst),
         "is_raw": bool(meta["is_raw"]),
-        "input_space": io_space,
+        "input_space": meta["source_space"] if meta["is_raw"] else io_space,
         "working_space": working_space,
         "output_space": output_space,
+        "bit_depth": written_bit_depth,
         "resolution": [w, h],
         "node_count": len(nodes),
         "applied_post_effects": list(post_effects.keys()) if post_effects else [],
     }
+    if meta["is_raw"]:
+        out_info["raw_highlight_mode"] = raw_highlight_mode
+        out_info["out_of_srgb_gamut_pct"] = meta.get("out_of_srgb_gamut_pct", 0.0)
+    return out_info
 
 
 def export_cube_lut(

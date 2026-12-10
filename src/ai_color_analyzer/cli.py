@@ -157,11 +157,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_gr.add_argument("image", help="Input raster or camera RAW image path")
     p_gr.add_argument("--spec", "-s", required=True, help="JSON file with {\"nodes\": [...], \"post_effects\": {...}}")
     p_gr.add_argument("--out", "-o", required=True, help="Output graded image path")
-    p_gr.add_argument("--working-space", choices=["srgb_display", "linear_srgb", "dwg_intermediate", "acescct"], default="srgb_display")
-    p_gr.add_argument("--output-space", choices=["srgb_display", "linear_srgb", "dwg_intermediate", "acescct"], default="srgb_display")
+    p_gr.add_argument("--working-space", choices=["srgb_display", "display_p3", "linear_srgb", "dwg_intermediate", "acescct", "aces_ap0"], default="srgb_display")
+    p_gr.add_argument("--output-space", choices=["srgb_display", "display_p3", "linear_srgb", "dwg_intermediate", "acescct", "aces_ap0"], default="srgb_display")
+    p_gr.add_argument("--bit-depth", type=int, choices=[8, 16], default=None, help="Output bit depth (default: 16 for TIFF, 8 otherwise)")
+    p_gr.add_argument("--raw-highlight", choices=["blend", "clip", "ignore"], default="blend", help="LibRaw highlight recovery mode (default: blend)")
     p_gr.add_argument("--cube", help="Optional output .cube 3D LUT path")
     p_gr.add_argument("--lut-size", type=int, default=33, help="3D LUT lattice size (default: 33)")
-    p_gr.add_argument("--lut-input-space", choices=["srgb_display", "linear_srgb", "dwg_intermediate", "acescct"], default="srgb_display")
+    p_gr.add_argument("--lut-input-space", choices=["srgb_display", "display_p3", "linear_srgb", "dwg_intermediate", "acescct", "aces_ap0"], default="srgb_display")
     p_gr.add_argument("--quality", type=int, default=95, help="JPEG/WEBP quality (default: 95)")
 
     # 6. export-lut (bake .cube LUT only)
@@ -170,9 +172,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_lut.add_argument("--out", "-o", required=True, help="Output .cube file path")
     p_lut.add_argument("--size", type=int, default=33, help="3D LUT lattice size (default: 33)")
     p_lut.add_argument("--title", default="AI Color Scope Grade", help="LUT title")
-    p_lut.add_argument("--working-space", choices=["srgb_display", "linear_srgb", "dwg_intermediate", "acescct"], default="srgb_display")
-    p_lut.add_argument("--input-space", choices=["srgb_display", "linear_srgb", "dwg_intermediate", "acescct"], default="srgb_display")
-    p_lut.add_argument("--output-space", choices=["srgb_display", "linear_srgb", "dwg_intermediate", "acescct"], default="srgb_display")
+    p_lut.add_argument("--working-space", choices=["srgb_display", "display_p3", "linear_srgb", "dwg_intermediate", "acescct", "aces_ap0"], default="srgb_display")
+    p_lut.add_argument("--input-space", choices=["srgb_display", "display_p3", "linear_srgb", "dwg_intermediate", "acescct", "aces_ap0"], default="srgb_display")
+    p_lut.add_argument("--output-space", choices=["srgb_display", "display_p3", "linear_srgb", "dwg_intermediate", "acescct", "aces_ap0"], default="srgb_display")
 
     return parser
 
@@ -257,6 +259,8 @@ def main(argv: list[str] | None = None) -> int:
             output_space=args.output_space,
             post_effects=post_effects,
             quality=args.quality,
+            bit_depth=args.bit_depth,
+            raw_highlight_mode=args.raw_highlight,
         )
         if args.cube:
             res["cube_lut"] = export_cube_lut(

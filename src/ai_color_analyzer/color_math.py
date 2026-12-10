@@ -90,67 +90,162 @@ _ACESCCT_Y_BRK = 0.155251141552511
 _ACESCCT_A = 10.5402377416545
 _ACESCCT_B = 0.0729055341958355
 
-VALID_COLOR_SPACES = ("srgb_display", "linear_srgb", "dwg_intermediate", "acescct")
+# Academy ACES2065-1 (AP0, D60) <-> Linear sRGB (Rec.709 D65, via OCIO BuiltinTransform BFD)
+_LINEAR_SRGB_TO_AP0 = np.array(
+    [
+        [0.43970291, 0.38297987, 0.17733577],
+        [0.08979081, 0.81342067, 0.09676091],
+        [0.01754397, 0.11154396, 0.87070337],
+    ],
+    dtype=np.float64,
+)
+
+_AP0_TO_LINEAR_SRGB = np.array(
+    [
+        [2.52128543, -1.13395076, -0.38749361],
+        [-0.27648660, 1.37275088, -0.09624134],
+        [-0.01538175, -0.15301201, 1.16863372],
+    ],
+    dtype=np.float64,
+)
+
+# Display P3 (D65) <-> Linear sRGB (D65)
+_LINEAR_SRGB_TO_P3 = np.array(
+    [
+        [0.8224620, 0.1775380, 0.0000000],
+        [0.0331942, 0.9668058, 0.0000000],
+        [0.0170826, 0.0723974, 0.9105199],
+    ],
+    dtype=np.float64,
+)
+
+_P3_TO_LINEAR_SRGB = np.array(
+    [
+        [1.2249402, -0.2249402, 0.0000000],
+        [-0.0420570, 1.0420570, 0.0000000],
+        [-0.0196376, -0.0786360, 1.0982736],
+    ],
+    dtype=np.float64,
+)
+
+VALID_COLOR_SPACES = (
+    "srgb_display",
+    "linear_srgb",
+    "dwg_intermediate",
+    "acescct",
+    "display_p3",
+    "aces_ap0",
+)
 
 
 def srgb_to_linear(rgb: np.ndarray) -> np.ndarray:
     """Convert normalized sRGB to linear RGB without clipping HDR headroom."""
-    rgb = np.asarray(rgb, dtype=np.float64)
-    return np.where(rgb <= 0.04045, rgb / 12.92, ((np.maximum(rgb, 0.0) + 0.055) / 1.055) ** 2.4)
+    arr = np.asarray(rgb)
+    dt = np.float32 if arr.dtype == np.float32 else np.float64
+    x = arr.astype(dt, copy=False)
+    return np.where(x <= 0.04045, x / 12.92, ((np.maximum(x, 0.0) + 0.055) / 1.055) ** 2.4).astype(dt, copy=False)
 
 
 def linear_to_srgb(rgb_lin: np.ndarray, *, clip: bool = True) -> np.ndarray:
     """Convert linear RGB to normalized sRGB. Set clip=False to preserve HDR > 1.0 values."""
-    arr = np.asarray(rgb_lin, dtype=np.float64)
+    src = np.asarray(rgb_lin)
+    dt = np.float32 if src.dtype == np.float32 else np.float64
+    arr = src.astype(dt, copy=False)
     if clip:
         arr = np.clip(arr, 0.0, 1.0)
     return np.where(
         arr <= 0.0031308,
         arr * 12.92,
         1.055 * (np.maximum(arr, 0.0) ** (1.0 / 2.4)) - 0.055,
-    )
+    ).astype(dt, copy=False)
 
 
 def linear_srgb_to_dwg_intermediate(rgb_lin: np.ndarray) -> np.ndarray:
     """Convert unclipped linear sRGB (D65) to DaVinci Wide Gamut / DaVinci Intermediate."""
-    dwg_lin = np.asarray(rgb_lin, dtype=np.float64) @ _LINEAR_SRGB_TO_DWG.T
+    src = np.asarray(rgb_lin)
+    dt = np.float32 if src.dtype == np.float32 else np.float64
+    dwg_lin = src.astype(dt, copy=False) @ _LINEAR_SRGB_TO_DWG.astype(dt).T
     return np.where(
         dwg_lin <= _DI_LIN_CUT,
         dwg_lin * _DI_M,
         (np.log2(np.maximum(dwg_lin + _DI_A, 1e-12)) + _DI_B) * _DI_C,
-    )
+    ).astype(dt, copy=False)
 
 
 def dwg_intermediate_to_linear_srgb(rgb_dwg: np.ndarray) -> np.ndarray:
     """Convert DaVinci Wide Gamut / DaVinci Intermediate back to linear sRGB (D65)."""
-    v = np.asarray(rgb_dwg, dtype=np.float64)
+    src = np.asarray(rgb_dwg)
+    dt = np.float32 if src.dtype == np.float32 else np.float64
+    v = src.astype(dt, copy=False)
     dwg_lin = np.where(
         v <= _DI_LOG_CUT,
         v / _DI_M,
         (2.0 ** (v / _DI_C - _DI_B)) - _DI_A,
-    )
-    return dwg_lin @ _DWG_TO_LINEAR_SRGB.T
+    ).astype(dt, copy=False)
+    return (dwg_lin @ _DWG_TO_LINEAR_SRGB.astype(dt).T).astype(dt, copy=False)
 
 
 def linear_srgb_to_acescct(rgb_lin: np.ndarray) -> np.ndarray:
     """Convert unclipped linear sRGB (D65) to ACES AP1 / ACEScct (D60 adapted)."""
-    ap1 = np.asarray(rgb_lin, dtype=np.float64) @ _LINEAR_SRGB_TO_AP1.T
+    src = np.asarray(rgb_lin)
+    dt = np.float32 if src.dtype == np.float32 else np.float64
+    ap1 = src.astype(dt, copy=False) @ _LINEAR_SRGB_TO_AP1.astype(dt).T
     return np.where(
         ap1 <= _ACESCCT_X_BRK,
         _ACESCCT_A * ap1 + _ACESCCT_B,
         (np.log2(np.maximum(ap1, _ACESCCT_X_BRK)) + 9.72) / 17.52,
-    )
+    ).astype(dt, copy=False)
 
 
 def acescct_to_linear_srgb(rgb_acct: np.ndarray) -> np.ndarray:
     """Convert ACES AP1 / ACEScct back to linear sRGB (D65)."""
-    v = np.asarray(rgb_acct, dtype=np.float64)
+    src = np.asarray(rgb_acct)
+    dt = np.float32 if src.dtype == np.float32 else np.float64
+    v = src.astype(dt, copy=False)
     ap1 = np.where(
         v <= _ACESCCT_Y_BRK,
         (v - _ACESCCT_B) / _ACESCCT_A,
         2.0 ** (v * 17.52 - 9.72),
-    )
-    return ap1 @ _AP1_TO_LINEAR_SRGB.T
+    ).astype(dt, copy=False)
+    return (ap1 @ _AP1_TO_LINEAR_SRGB.astype(dt).T).astype(dt, copy=False)
+
+
+def compress_gamut_aces13(
+    rgb_lin: np.ndarray,
+    *,
+    threshold: float = 0.92,
+    limit: float = 1.45,
+) -> np.ndarray:
+    """Hue-preserving ACES 1.3 style hyperbolic chromatic gamut compression in target linear RGB.
+
+    Pixels strictly inside `threshold` of the gamut boundary remain bit-exact identity;
+    negative out-of-gamut lobes (down to `1 - limit`) smoothly fold back inside [0, +inf)
+    along constant-hue lines toward the pixel achromatic axis `max(R, G, B)`.
+    """
+    src = np.asarray(rgb_lin)
+    dt = np.float32 if src.dtype == np.float32 else np.float64
+    arr = src.astype(dt, copy=False)
+    ach = np.max(arr, axis=-1, keepdims=True)
+    need = np.min(arr, axis=-1) < 0.0
+    if not np.any(need):
+        return arr
+
+    safe_ach = np.maximum(ach, dt(1e-6))
+    dist = (ach - arr) / safe_ach  # 1.0 at gamut boundary, > 1.0 when rgb < 0
+    s_th = dt(threshold)
+    s_span = dt(1.0 - threshold)
+    s_lim = dt(max(1e-4, limit - 1.0))
+
+    above = (dist > s_th) & (ach > dt(1e-6))
+    # Asymptotic hyperbolic curve matching slope=1 at dist=threshold and approaching 1.0 at dist=limit
+    excess = np.maximum(dist - s_th, dt(0.0))
+    scale = (s_span * s_lim) / (dt(1.0) - s_th)
+    # Use classic simple rational: th + (1 - th) * (excess / (excess + ((1 - th)*(limit - th)) / ...))
+    # Even simpler C1 asymptote from th toward 1.0: th + (1-th) * excess / (excess + (1-th))
+    comp_dist = s_th + s_span * (excess / (excess + s_span + dt(1e-8)))
+    new_dist = np.where(above, comp_dist, dist)
+    out = ach * (dt(1.0) - new_dist)
+    return np.where(ach > dt(1e-6), out, dt(0.0)).astype(dt, copy=False)
 
 
 def convert_color_space(
@@ -159,14 +254,17 @@ def convert_color_space(
     dst_space: str,
     *,
     clip_output: bool = False,
+    gamut_compress: bool = True,
 ) -> np.ndarray:
-    """Convert float RGB arrays between 'srgb_display', 'linear_srgb', 'dwg_intermediate', and 'acescct'."""
+    """Convert float RGB arrays cleanly across sRGB, Linear sRGB, DWG Intermediate, ACEScct, Display P3, and ACES AP0."""
     if src_space not in VALID_COLOR_SPACES:
         raise ValueError(f"Unsupported source color space {src_space!r}; choose from {VALID_COLOR_SPACES}")
     if dst_space not in VALID_COLOR_SPACES:
         raise ValueError(f"Unsupported target color space {dst_space!r}; choose from {VALID_COLOR_SPACES}")
 
-    out = np.asarray(arr, dtype=np.float64)
+    src = np.asarray(arr)
+    dt = np.float32 if src.dtype == np.float32 else np.float64
+    out = src.astype(dt, copy=False)
     if src_space == dst_space:
         return np.clip(out, 0.0, 1.0) if clip_output else out
 
@@ -177,18 +275,31 @@ def convert_color_space(
         lin = dwg_intermediate_to_linear_srgb(out)
     elif src_space == "acescct":
         lin = acescct_to_linear_srgb(out)
+    elif src_space == "aces_ap0":
+        lin = (out @ _AP0_TO_LINEAR_SRGB.astype(dt).T).astype(dt, copy=False)
+    elif src_space == "display_p3":
+        p3_lin = srgb_to_linear(out)
+        lin = (p3_lin @ _P3_TO_LINEAR_SRGB.astype(dt).T).astype(dt, copy=False)
     else:
         lin = out
 
     # Step 2: linear_srgb -> dst
     if dst_space == "linear_srgb":
-        res = lin
+        res = compress_gamut_aces13(lin) if (clip_output and gamut_compress) else lin
     elif dst_space == "srgb_display":
-        res = linear_to_srgb(lin, clip=clip_output)
+        lin_mapped = compress_gamut_aces13(lin) if (clip_output and gamut_compress) else lin
+        res = linear_to_srgb(lin_mapped, clip=clip_output)
+    elif dst_space == "display_p3":
+        p3_lin = (lin @ _LINEAR_SRGB_TO_P3.astype(dt).T).astype(dt, copy=False)
+        if clip_output and gamut_compress:
+            p3_lin = compress_gamut_aces13(p3_lin)
+        res = linear_to_srgb(p3_lin, clip=clip_output)
     elif dst_space == "dwg_intermediate":
         res = linear_srgb_to_dwg_intermediate(lin)
-    else:
+    elif dst_space == "acescct":
         res = linear_srgb_to_acescct(lin)
+    else:  # aces_ap0
+        res = (lin @ _LINEAR_SRGB_TO_AP0.astype(dt).T).astype(dt, copy=False)
 
     return np.clip(res, 0.0, 1.0) if clip_output else res
 

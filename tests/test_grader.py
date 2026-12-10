@@ -293,3 +293,43 @@ def test_soft_clip_aces2_and_grading_tone(tmp_path: Path) -> None:
     )
     assert lut_res["entries"] == 17**3
     assert lut_path.exists()
+
+
+def test_wide_gamut_aces_ap0_gamut_compression_and_16bit_tiff(tmp_path: Path) -> None:
+    from ai_color_analyzer.color_math import compress_gamut_aces13, convert_color_space
+    from ai_color_analyzer.grader import grade_image
+    from ai_color_analyzer.media_io import load_image
+
+    # 1. ACES AP0 and Display P3 HDR round-trips
+    hdr_in = np.array([[2.2, 0.9, 0.18], [0.5, 0.5, 0.5]], dtype=np.float64)
+    for sp in ("aces_ap0", "display_p3"):
+        enc = convert_color_space(hdr_in, "linear_srgb", sp, clip_output=False)
+        back = convert_color_space(enc, sp, "linear_srgb", clip_output=False)
+        assert np.allclose(hdr_in, back, atol=1e-4)
+
+    # 2. Hue-preserving gamut compression: interior colors untouched, out-of-gamut folded smoothly >= 0
+    gamut_test = np.array([[0.50, 0.25, 0.12], [-0.25, 0.85, 0.04]], dtype=np.float32)
+    comp = compress_gamut_aces13(gamut_test)
+    assert np.allclose(comp[0], gamut_test[0], atol=1e-6)  # Interior color bit-exact
+    assert comp[1].min() >= 0.0
+    # Verify hue direction (G > B > R preserved smoothly without snapping G)
+    assert comp[1, 1] > comp[1, 2] > comp[1, 0]
+
+    # 3. 16-bit Display P3 TIFF export + 16-bit readback round-trip
+    src = _make_sample_image(tmp_path / "src_p3.png")
+    out_tiff = tmp_path / "out_p3_16bit.tiff"
+    gr = grade_image(
+        src,
+        out_tiff,
+        [{"type": "subtractive", "density": 0.35}],
+        working_space="acescct",
+        output_space="display_p3",
+    )
+    assert gr["bit_depth"] == 16
+    assert gr["output_space"] == "display_p3"
+    assert out_tiff.exists()
+
+    reloaded, meta = load_image(out_tiff, max_dim=0, working_space="srgb_display", dtype=np.float32)
+    assert meta["bit_depth"] == 16
+    assert meta["original_mode"] == "RGB_16"
+    assert reloaded.shape == (120, 160, 3)
