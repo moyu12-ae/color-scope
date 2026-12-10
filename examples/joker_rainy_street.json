@@ -1,0 +1,72 @@
+{
+  "working_space": "acescct",
+  "nodes": [
+    {
+      "type": "wb",
+      "temp_shift": -11.0,
+      "tint_shift": 3.0
+    },
+    {
+      "type": "primaries",
+      "style": "log",
+      "exposure": -1.26,
+      "contrast": 1.19,
+      "pivot": 0.16,
+      "saturation": 1.30,
+      "offset": [-0.036, 0.002, 0.022]
+    },
+    {
+      "type": "rgb_curves",
+      "style": "log",
+      "master": [
+        [0.0, 0.0],
+        [0.20, 0.13],
+        [0.40, 0.38],
+        [0.65, 0.68],
+        [1.0, 1.0]
+      ],
+      "red": [
+        [0.0, 0.0],
+        [0.26, 0.215],
+        [0.46, 0.46],
+        [0.68, 0.705],
+        [1.0, 1.0]
+      ],
+      "green": [
+        [0.0, 0.0],
+        [0.25, 0.255],
+        [0.48, 0.48],
+        [0.70, 0.70],
+        [1.0, 1.0]
+      ],
+      "blue": [
+        [0.0, 0.018],
+        [0.22, 0.285],
+        [0.44, 0.415],
+        [0.68, 0.635],
+        [1.0, 1.0]
+      ]
+    },
+    {
+      "type": "subtractive",
+      "density": 0.38,
+      "saturation": 1.14,
+      "preserve_luma": true
+    },
+    {
+      "type": "soft_clip",
+      "low_knee": 0.02,
+      "low_floor": 0.002,
+      "high_knee": 0.62,
+      "high_ceil": 0.90,
+      "highlight_desat": 0.38
+    }
+  ],
+  "post_effects": {
+    "film_grain": {
+      "amount": 0.02,
+      "size": 1.25,
+      "seed": 42
+    }
+  }
+}

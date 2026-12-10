@@ -6,7 +6,7 @@
 
 ## 效果演示（Showcase）
 
-以下两个跨场景电影仿色案例均**完全脱离外部调色软件**，由 AI 仅通过 `color-scope` 客观示波器与 `color-grade`（OpenColorIO 2.6 + Lightroom 8 色相 HSL + Qualifier 限定器）按 **Numeric-Gate（数值门控）** 闭环调色完成，并同步导出 33³ `.cube` 3D LUT：
+以下三个跨场景电影仿色案例均**完全脱离外部调色软件**，由 AI 仅通过 `color-scope` 客观示波器与 `color-grade`（OpenColorIO 2.6 + Beer-Lambert 光学减色法 + C1 柔性高光滚降 + Lightroom 8 色相 HSL）按 **Numeric-Gate（数值门控）** 闭环调色完成，并同步导出 33³ `.cube` 3D LUT：
 
 ### 原图（Coffee Shop Input）
 <img src="docs/assets/source_cafe.jpg" width="680" alt="Source Cafe Image" />
@@ -28,6 +28,19 @@
 | <img src="docs/assets/demo_interstellar_ref.jpg" width="280" /> | <img src="docs/assets/demo_interstellar_graded.jpg" width="320" /> | <img src="docs/assets/demo_interstellar_scopes.jpg" width="300" /> |
 
 - **复现命令**：`uv run color-scope grade docs/assets/source_cafe.jpg --spec examples/interstellar_mann.json -o out_interstellar.jpg --cube out_interstellar.cube`
+
+### 案例三：《小丑（Joker）》深青暗部 × 暖琥珀夜景分离（ACEScct 全连续 `log` 管线）
+> 全程在 `ACEScct` 广色域工作空间中仅用平滑连续的 `log` 全局节点（无局部硬遮罩）+ `subtractive` 光学减色密度 + `soft_clip`（`high_knee=0.62, high_ceil=0.90, highlight_desat=0.38`）完成：将雨夜老街沉入 Kodak 2383 风格的深冷青蓝暗部（`lift rg=-2.76, bg=+0.56`），同时保留路灯与湿滑路面的暖琥珀高光与自然暖白灯芯过渡；RGB 三通道 `≥99%` 裁切均为 **`0.00%`**，矢量图主色排序（`cyan 18.9% > azure 15.6% > orange 8.7% > spring 4.2%`）与参考图完全一致。
+
+| 雨夜原图（Rainy Night Input） | *Joker* 参考风格图 |
+| :---: | :---: |
+| <img src="docs/assets/source_rainy_street.jpg" width="420" alt="Rainy Night Source Image" /> | <img src="docs/assets/demo_joker_ref.jpg" width="420" alt="Joker Reference Frame" /> |
+
+| `ACEScct` 独立引擎仿色成片 | FFmpeg 四合一示波器验证 |
+| :---: | :---: |
+| <img src="docs/assets/demo_joker_graded.jpg" width="420" alt="Joker Graded Night Street" /> | <img src="docs/assets/demo_joker_scopes.jpg" width="420" alt="Joker Graded Quad Scopes" /> |
+
+- **复现命令**：`uv run color-scope grade docs/assets/source_rainy_street.jpg --spec examples/joker_rainy_street.json --working-space acescct -o out_joker.jpg --cube out_joker.cube`
 
 ### 与 DaVinci Resolve 专业节点链无缝协作（`.cube` 3D LUT）
 > 调色后同步烘焙的标准 `33³` / `65³` `.cube` 3D LUT 可直接导入 DaVinci Resolve（如下图 `03` 号 LUT 节点），与 `LensNode` 等第三方 OFX 插件（`02`）及后续手工精细校正节点（`04`）自由串联协作。
