@@ -1,13 +1,16 @@
 [project]
 name = "ai-color-analyzer"
-version = "0.1.0"
-description = "Headless, AI-optimized objective color science & DaVinci-style scopes analyzer (CLI + MCP)"
+version = "0.2.0"
+description = "Headless, AI-optimized objective color science, DaVinci-style scopes analyzer & OpenColorIO grader (CLI + MCP)"
+readme = "README.md"
+license = { text = "MIT" }
 requires-python = ">=3.11"
 dependencies = [
     "mcp>=2.3.0",
     "numpy>=2.0.0",
     "opencolorio>=2.6.0",
     "pillow>=11.0.0",
+    "rawpy>=0.28.0",
 ]
 
 [project.scripts]

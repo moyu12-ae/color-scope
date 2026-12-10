@@ -2,16 +2,14 @@
 
 from __future__ import annotations
 
-import base64
-import io
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PIL import Image, ImageOps
 
 from .color_math import compute_rec709_luma, srgb_to_hsv, srgb_to_xyz, xyz_to_xy_uv
 from .histogram import analyze_histogram, compute_histogram_256
+from .media_io import load_image, make_preview_thumbnail_data_url
 from .palette import (
     analyze_palette_harmony,
     analyze_zones_and_tone,
@@ -28,61 +26,43 @@ from .warper import analyze_color_warper, compute_warper_scatter_bins
 ALL_SECTIONS = ("scopes", "warper", "histogram", "palette")
 
 
-def load_image_rgb(image_path: str | Path, max_dim: int = 1024) -> tuple[np.ndarray, dict[str, Any]]:
-    """Load an image as normalized sRGB float64 array (H, W, 3) in [0, 1].
-    Handles EXIF orientation and optional downsampling for fast statistical analysis.
+def load_image_rgb(
+    image_path: str | Path,
+    max_dim: int = 0,
+    *,
+    raw_highlight_mode: str = "blend",
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Load raster, ICC-tagged 16-bit TIFF, or camera RAW image as normalized sRGB float32 (H, W, 3).
+    RAW files preserve wide-gamut AP0 & headroom diagnostics in `meta` before display-referred mapping.
     """
-    p = Path(image_path)
-    if not p.exists():
-        raise FileNotFoundError(f"Image not found: {p}")
-
-    with Image.open(p) as img:
-        img = ImageOps.exif_transpose(img)
-        orig_w, orig_h = img.size
-        orig_mode = img.mode
-        rgb_img = img.convert("RGB")
-
-        if max_dim > 0 and max(orig_w, orig_h) > max_dim:
-            scale = max_dim / float(max(orig_w, orig_h))
-            new_w = max(1, int(round(orig_w * scale)))
-            new_h = max(1, int(round(orig_h * scale)))
-            rgb_img = rgb_img.resize((new_w, new_h), Image.Resampling.BILINEAR)
-        else:
-            new_w, new_h = orig_w, orig_h
-
-        arr = np.asarray(rgb_img, dtype=np.float64) / 255.0
-
-    meta = {
-        "file_name": p.name,
-        "file_path": str(p.resolve()),
-        "original_resolution": [orig_w, orig_h],
-        "original_mode": orig_mode,
-        "analyzed_resolution": [new_w, new_h],
-        "pixel_count_analyzed": int(new_w * new_h),
-    }
-    return arr, meta
+    return load_image(
+        image_path,
+        max_dim=max_dim,
+        working_space="srgb_display",
+        dtype=np.float32,
+        raw_highlight_mode=raw_highlight_mode,
+    )
 
 
 def _build_visual_payload(
     rgb: np.ndarray,
     warper_pivot_deg: float,
     warper_space: str,
+    *,
+    luma: np.ndarray | None = None,
+    hsv: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Build compact 2D density matrices + thumbnail for the interactive HTML viewer."""
     h_img, w_img, _ = rgb.shape
 
-    # 1. Embedded preview thumbnail (base64 JPEG)
-    thumb_pil = Image.fromarray(np.clip(np.round(rgb * 255.0), 0, 255).astype(np.uint8))
-    thumb_pil.thumbnail((560, 560), Image.Resampling.LANCZOS)
-    buf = io.BytesIO()
-    thumb_pil.save(buf, format="JPEG", quality=85)
-    thumb_b64 = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    # 1. Embedded preview thumbnail (base64 JPEG — downsampled strictly for visual inspection)
+    thumb_b64 = make_preview_thumbnail_data_url(rgb, max_edge=560, quality=85)
 
     # 2. Luma Waveform 2D matrix (64 rows [0..1] x 128 cols [left..right])
-    luma = np.clip(compute_rec709_luma(rgb), 0.0, 1.0)
-    xs = np.broadcast_to(np.linspace(0.0, 1.0 - 1e-6, w_img), (h_img, w_img)).ravel()
+    luma_arr = np.clip(luma if luma is not None else compute_rec709_luma(rgb), 0.0, 1.0)
+    xs = np.broadcast_to(np.linspace(0.0, 1.0 - 1e-6, w_img, dtype=np.float32), (h_img, w_img)).ravel()
     wf_hist, _, _ = np.histogram2d(
-        luma.ravel(), xs, bins=[64, 128], range=[[0.0, 1.0], [0.0, 1.0]]
+        luma_arr.ravel(), xs, bins=[64, 128], range=[[0.0, 1.0], [0.0, 1.0]]
     )
 
     # 3. RGB Parade 2D matrices (64 rows x 48 cols per channel)
@@ -104,28 +84,29 @@ def _build_visual_payload(
         cr.ravel(), cb.ravel(), bins=[96, 96], range=[[-1.0, 1.0], [-1.0, 1.0]]
     )
 
-    # 5. CIE 1931 xy 2D scatter density (80 x 80 in x:[0,0.8], y:[0,0.9])
-    xyz = srgb_to_xyz(rgb)
-    cx, cy, _, _ = xyz_to_xy_uv(xyz)
-    Y = xyz[..., 1]
-    valid_cie = Y.ravel() > 0.005
-    if np.any(valid_cie):
-        cie_hist, _, _ = np.histogram2d(
-            cy.ravel()[valid_cie],
-            cx.ravel()[valid_cie],
-            bins=[80, 80],
-            range=[[0.0, 0.9], [0.0, 0.8]],
-        )
-    else:
-        cie_hist = np.zeros((80, 80), dtype=np.int32)
+    # 5. CIE 1931 xy 2D scatter density (80 x 80 in x:[0,0.8], y:[0,0.9]) — chunked for low RAM
+    cie_hist = np.zeros((80, 80), dtype=np.int64)
+    flat_rgb = rgb.reshape(-1, 3)
+    for start in range(0, len(flat_rgb), 1_000_000):
+        xyz = srgb_to_xyz(flat_rgb[start : start + 1_000_000])
+        cx, cy, _, _ = xyz_to_xy_uv(xyz)
+        valid_cie = xyz[..., 1] > 0.005
+        if np.any(valid_cie):
+            h_chunk, _, _ = np.histogram2d(
+                cy[valid_cie],
+                cx[valid_cie],
+                bins=[80, 80],
+                range=[[0.0, 0.9], [0.0, 0.8]],
+            )
+            cie_hist += h_chunk.astype(np.int64)
 
     # 6. Color Warper 72x72 dual plane density maps
     warper_maps = compute_warper_scatter_bins(
-        rgb, bins=72, pivot_deg=warper_pivot_deg, space=warper_space
+        rgb, bins=72, pivot_deg=warper_pivot_deg, space=warper_space, hsv=hsv
     )
 
     # 7. High-res 256-bin histogram
-    hist_256 = compute_histogram_256(rgb)
+    hist_256 = compute_histogram_256(rgb, luma=luma_arr)
 
     return {
         "thumbnail_data_url": thumb_b64,
@@ -139,7 +120,7 @@ def _build_visual_payload(
 
 
 def _compact_report(result: dict[str, Any]) -> dict[str, Any]:
-    """Strip large 2D/bin arrays and redundant fields for ultra-low-token AI consumption."""
+    """Strip large 2D/bin arrays and secondary fields while preserving identical JSON Schema keys."""
     if "scopes" in result:
         sc = result["scopes"]
         sc["luma_waveform"].pop("spatial_horizontal_profile", None)
@@ -155,18 +136,7 @@ def _compact_report(result: dict[str, Any]) -> dict[str, Any]:
     if "color_warper" in result:
         wp = result["color_warper"]
         for pkey in ("chroma_luma_plane_a", "chroma_luma_plane_b"):
-            plane = wp[pkey]
-            plane.pop("density_grid_pct", None)
-            plane["luma_trajectory"] = [
-                {
-                    "band": pt["luma_band"],
-                    "pct": pt["pixel_pct"],
-                    "mean": pt["mean_offset"],
-                    "p10": pt["p10_offset"],
-                    "p90": pt["p90_offset"],
-                }
-                for pt in plane["luma_trajectory"]
-            ]
+            wp[pkey].pop("density_grid_pct", None)
         wp["hue_saturation_spiderweb"].pop("density_matrix_pct", None)
     if "histogram" in result:
         for ch in ("luma", "red", "green", "blue"):
@@ -174,19 +144,9 @@ def _compact_report(result: dict[str, Any]) -> dict[str, Any]:
                 result["histogram"][ch].pop("bins_pct", None)
     if "palette_and_tone" in result:
         pt = result["palette_and_tone"]
-        pt["dominant_colors"] = [
-            {
-                "rank": c["rank"],
-                "hex": c["hex"],
-                "pct": c["ratio_pct"],
-                "hsb": c["hsb"],
-                "lab": c["cielab"],
-            }
-            for c in pt["dominant_colors"]
-        ]
-        tz = pt["tone_and_zones"]
-        if "zones_9" in tz:
-            tz["zones_9_pct"] = [z["pixel_pct"] for z in tz.pop("zones_9")]
+        for c in pt["dominant_colors"]:
+            for k in ("rgb", "hsl", "oklab", "pixel_count"):
+                c.pop(k, None)
     return result
 
 
@@ -216,7 +176,7 @@ def _summarize_report(report: dict[str, Any]) -> dict[str, Any]:
 def analyze_image(
     image_path: str | Path,
     *,
-    max_dim: int = 1024,
+    max_dim: int = 0,
     sections: list[str] | tuple[str, ...] | None = None,
     warper_grid: int = 6,
     warper_pivot_deg: float = 0.0,
@@ -225,10 +185,16 @@ def analyze_image(
     histogram_bins: int = 16,
     detail: str = "standard",
     include_visual_payload: bool = False,
+    raw_highlight_mode: str = "blend",
 ) -> dict[str, Any]:
     """Run objective DaVinci-style color analysis on a single image."""
     selected = set(sections) if sections else set(ALL_SECTIONS)
-    rgb, meta = load_image_rgb(image_path, max_dim=max_dim)
+    rgb, meta = load_image_rgb(image_path, max_dim=max_dim, raw_highlight_mode=raw_highlight_mode)
+
+    need_luma = bool(selected & {"scopes", "histogram", "palette"}) or include_visual_payload
+    need_hsv = ("scopes" in selected) or (("warper" in selected or include_visual_payload) and warper_space == "hsv")
+    luma_shared = np.clip(compute_rec709_luma(rgb), 0.0, 1.0) if need_luma else None
+    hsv_shared = srgb_to_hsv(rgb) if need_hsv else None
 
     result: dict[str, Any] = {
         "schema_version": "1.0",
@@ -239,9 +205,9 @@ def analyze_image(
 
     if "scopes" in selected:
         result["scopes"] = {
-            "luma_waveform": analyze_luma_waveform(rgb),
-            "rgb_parade": analyze_rgb_parade(rgb),
-            "vectorscope": analyze_vectorscope(rgb),
+            "luma_waveform": analyze_luma_waveform(rgb, luma=luma_shared),
+            "rgb_parade": analyze_rgb_parade(rgb, luma=luma_shared),
+            "vectorscope": analyze_vectorscope(rgb, hsv=hsv_shared),
             "cie_chromaticity": analyze_cie_chromaticity(rgb),
         }
 
@@ -251,14 +217,15 @@ def analyze_image(
             grid_size=warper_grid,
             pivot_deg=warper_pivot_deg,
             space=warper_space,
+            hsv=hsv_shared if warper_space == "hsv" else None,
         )
 
     if "histogram" in selected:
-        result["histogram"] = analyze_histogram(rgb, bins=histogram_bins)
+        result["histogram"] = analyze_histogram(rgb, bins=histogram_bins, luma=luma_shared)
 
     if "palette" in selected:
         dominant = extract_dominant_colors_mmcq(rgb, count=palette_count)
-        zones_tone = analyze_zones_and_tone(rgb)
+        zones_tone = analyze_zones_and_tone(rgb, luma=luma_shared)
         harmony = analyze_palette_harmony(dominant)
         result["palette_and_tone"] = {
             "dominant_colors": dominant,
@@ -274,6 +241,8 @@ def analyze_image(
             rgb,
             warper_pivot_deg=warper_pivot_deg,
             warper_space=warper_space,
+            luma=luma_shared,
+            hsv=hsv_shared if warper_space == "hsv" else None,
         )
 
     return result
@@ -304,6 +273,19 @@ def _compute_objective_delta(ref: dict[str, Any], target: dict[str, Any]) -> dic
                 "b_mean_diff": _delta(tz.get("b_mean"), rz.get("b_mean"), 2),
                 "rg_diff_delta": _delta(tz.get("rg_diff"), rz.get("rg_diff"), 2),
                 "bg_diff_delta": _delta(tz.get("bg_diff"), rz.get("bg_diff"), 2),
+            }
+        if "channel_bounds" in rp and "channel_bounds" in tp:
+            parade_delta["channel_bounds_diff"] = {
+                ch: {
+                    f"{stat}_diff": _delta(tp["channel_bounds"][ch].get(stat), rp["channel_bounds"][ch].get(stat), 2)
+                    for stat in ("min", "p01", "p95", "p99", "p99_9", "max")
+                }
+                for ch in ("r", "g", "b")
+            }
+        if "channel_clipping_pct" in rp and "channel_clipping_pct" in tp:
+            parade_delta["clipping_diff"] = {
+                k: _delta(tp["channel_clipping_pct"].get(k), rp["channel_clipping_pct"].get(k), 3)
+                for k in ("r_low_le_1", "g_low_le_1", "b_low_le_1", "r_high_ge_99", "g_high_ge_99", "b_high_ge_99")
             }
 
         sector_deltas = []
@@ -424,7 +406,7 @@ def compare_images(
     reference_path: str | Path,
     target_path: str | Path,
     *,
-    max_dim: int = 1024,
+    max_dim: int = 0,
     sections: list[str] | tuple[str, ...] | None = None,
     warper_grid: int = 6,
     warper_pivot_deg: float = 0.0,
@@ -434,6 +416,7 @@ def compare_images(
     only_delta: bool = True,
     detail: str = "standard",
     include_visual_payload: bool = False,
+    raw_highlight_mode: str = "blend",
 ) -> dict[str, Any]:
     """Compare target image against reference image and return objective measurements + deltas.
 
@@ -452,6 +435,7 @@ def compare_images(
         histogram_bins=histogram_bins,
         detail=internal_detail,
         include_visual_payload=include_visual_payload,
+        raw_highlight_mode=raw_highlight_mode,
     )
     target_report = analyze_image(
         target_path,
@@ -464,6 +448,7 @@ def compare_images(
         histogram_bins=histogram_bins,
         detail=internal_detail,
         include_visual_payload=include_visual_payload,
+        raw_highlight_mode=raw_highlight_mode,
     )
     delta = _compute_objective_delta(ref_report, target_report)
 

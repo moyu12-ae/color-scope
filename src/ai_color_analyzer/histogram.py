@@ -6,7 +6,7 @@ from typing import Any
 
 import numpy as np
 
-from .color_math import compute_rec709_luma
+from .color_math import compute_rec709_luma, fast_quantiles
 
 
 def _channel_stats(values_255: np.ndarray, bins: int) -> dict[str, Any]:
@@ -21,13 +21,18 @@ def _channel_stats(values_255: np.ndarray, bins: int) -> dict[str, Any]:
     mean = float(np.mean(flat))
     std = float(np.std(flat))
     if std > 1e-6:
-        skewness = float(np.mean(((flat - mean) / std) ** 3))
+        m3_sum = 0.0
+        chunk_size = 2_000_000
+        for start in range(0, total, chunk_size):
+            ch = flat[start : start + chunk_size]
+            m3_sum += float(np.sum(((ch - mean) / std) ** 3))
+        skewness = m3_sum / total
     else:
         skewness = 0.0
 
     return {
         "mean_255": round(mean, 2),
-        "median_255": round(float(np.median(flat)), 2),
+        "median_255": round(fast_quantiles(flat, [50.0], 0.0, 256.0)[0], 2),
         "std_255": round(std, 2),
         "skewness": round(skewness, 3),
         "peak_level_255": peak_bin_256,
@@ -37,9 +42,15 @@ def _channel_stats(values_255: np.ndarray, bins: int) -> dict[str, Any]:
     }
 
 
-def analyze_histogram(rgb: np.ndarray, bins: int = 16) -> dict[str, Any]:
+def analyze_histogram(
+    rgb: np.ndarray,
+    bins: int = 16,
+    *,
+    luma: np.ndarray | None = None,
+) -> dict[str, Any]:
     """Compute compact Luma and R/G/B histograms plus clipping & skewness."""
-    luma_255 = compute_rec709_luma(rgb) * 255.0
+    luma_arr = luma if luma is not None else compute_rec709_luma(rgb)
+    luma_255 = luma_arr * 255.0
     r_255 = rgb[..., 0] * 255.0
     g_255 = rgb[..., 1] * 255.0
     b_255 = rgb[..., 2] * 255.0
@@ -53,9 +64,14 @@ def analyze_histogram(rgb: np.ndarray, bins: int = 16) -> dict[str, Any]:
     }
 
 
-def compute_histogram_256(rgb: np.ndarray) -> dict[str, list[int]]:
+def compute_histogram_256(
+    rgb: np.ndarray,
+    *,
+    luma: np.ndarray | None = None,
+) -> dict[str, list[int]]:
     """Compute 256-bin raw counts for high-resolution HTML chart rendering."""
-    luma_255 = np.clip(compute_rec709_luma(rgb) * 255.0, 0.0, 255.0)
+    luma_arr = luma if luma is not None else compute_rec709_luma(rgb)
+    luma_255 = np.clip(luma_arr * 255.0, 0.0, 255.0)
     r_255 = np.clip(rgb[..., 0] * 255.0, 0.0, 255.0)
     g_255 = np.clip(rgb[..., 1] * 255.0, 0.0, 255.0)
     b_255 = np.clip(rgb[..., 2] * 255.0, 0.0, 255.0)

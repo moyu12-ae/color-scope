@@ -15,6 +15,16 @@ dist/
 # Large installers, local screenshots & sample outputs (keep docs/assets/)
 *.pkg
 *.dmg
+*.arw
+*.ARW
+*.3fr
+*.3FR
+*.dng
+*.cr2
+*.cr3
+*.nef
+样片/
+参考竞品（不上传 git 和 GitHub）/
 *.png
 *.jpg
 *.jpeg
@@ -26,3 +36,4 @@ dist/
 !docs/
 !docs/assets/
 !docs/assets/*
+tests/outputs/
