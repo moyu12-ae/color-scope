@@ -40,20 +40,108 @@ _OKLAB_LMS_TO_LAB = np.array(
 )
 
 
+# Blackmagic DaVinci Wide Gamut <-> Linear sRGB (derived from published D65 primaries)
+_LINEAR_SRGB_TO_DWG = np.array(
+    [
+        [0.5627675, 0.3235166, 0.1137160],
+        [0.0777546, 0.7495773, 0.1726680],
+        [0.0646692, 0.1919987, 0.7433321],
+    ],
+    dtype=np.float64,
+)
+
+_DWG_TO_LINEAR_SRGB = np.array(
+    [
+        [1.8986149, -0.7921762, -0.1064387],
+        [-0.1689488, 1.4889758, -0.3200270],
+        [-0.1215392, -0.3156759, 1.4372150],
+    ],
+    dtype=np.float64,
+)
+
+_DI_A = 0.0075
+_DI_B = 7.0
+_DI_C = 0.07329248
+_DI_M = 10.44426855
+_DI_LIN_CUT = 0.00262409
+_DI_LOG_CUT = 0.02740668
+
+VALID_COLOR_SPACES = ("srgb_display", "linear_srgb", "dwg_intermediate")
+
+
 def srgb_to_linear(rgb: np.ndarray) -> np.ndarray:
-    """Convert normalized sRGB [0, 1] to linear RGB [0, 1]."""
+    """Convert normalized sRGB to linear RGB without clipping HDR headroom."""
     rgb = np.asarray(rgb, dtype=np.float64)
-    return np.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4)
+    return np.where(rgb <= 0.04045, rgb / 12.92, ((np.maximum(rgb, 0.0) + 0.055) / 1.055) ** 2.4)
 
 
-def linear_to_srgb(rgb_lin: np.ndarray) -> np.ndarray:
-    """Convert linear RGB [0, 1] to normalized sRGB [0, 1]."""
-    rgb_lin = np.clip(np.asarray(rgb_lin, dtype=np.float64), 0.0, 1.0)
+def linear_to_srgb(rgb_lin: np.ndarray, *, clip: bool = True) -> np.ndarray:
+    """Convert linear RGB to normalized sRGB. Set clip=False to preserve HDR > 1.0 values."""
+    arr = np.asarray(rgb_lin, dtype=np.float64)
+    if clip:
+        arr = np.clip(arr, 0.0, 1.0)
     return np.where(
-        rgb_lin <= 0.0031308,
-        rgb_lin * 12.92,
-        1.055 * (rgb_lin ** (1.0 / 2.4)) - 0.055,
+        arr <= 0.0031308,
+        arr * 12.92,
+        1.055 * (np.maximum(arr, 0.0) ** (1.0 / 2.4)) - 0.055,
     )
+
+
+def linear_srgb_to_dwg_intermediate(rgb_lin: np.ndarray) -> np.ndarray:
+    """Convert unclipped linear sRGB (D65) to DaVinci Wide Gamut / DaVinci Intermediate."""
+    dwg_lin = np.asarray(rgb_lin, dtype=np.float64) @ _LINEAR_SRGB_TO_DWG.T
+    return np.where(
+        dwg_lin <= _DI_LIN_CUT,
+        dwg_lin * _DI_M,
+        (np.log2(np.maximum(dwg_lin + _DI_A, 1e-12)) + _DI_B) * _DI_C,
+    )
+
+
+def dwg_intermediate_to_linear_srgb(rgb_dwg: np.ndarray) -> np.ndarray:
+    """Convert DaVinci Wide Gamut / DaVinci Intermediate back to linear sRGB (D65)."""
+    v = np.asarray(rgb_dwg, dtype=np.float64)
+    dwg_lin = np.where(
+        v <= _DI_LOG_CUT,
+        v / _DI_M,
+        (2.0 ** (v / _DI_C - _DI_B)) - _DI_A,
+    )
+    return dwg_lin @ _DWG_TO_LINEAR_SRGB.T
+
+
+def convert_color_space(
+    arr: np.ndarray,
+    src_space: str,
+    dst_space: str,
+    *,
+    clip_output: bool = False,
+) -> np.ndarray:
+    """Convert float RGB arrays between 'srgb_display', 'linear_srgb', and 'dwg_intermediate'."""
+    if src_space not in VALID_COLOR_SPACES:
+        raise ValueError(f"Unsupported source color space {src_space!r}; choose from {VALID_COLOR_SPACES}")
+    if dst_space not in VALID_COLOR_SPACES:
+        raise ValueError(f"Unsupported target color space {dst_space!r}; choose from {VALID_COLOR_SPACES}")
+
+    out = np.asarray(arr, dtype=np.float64)
+    if src_space == dst_space:
+        return np.clip(out, 0.0, 1.0) if clip_output else out
+
+    # Step 1: src -> linear_srgb
+    if src_space == "srgb_display":
+        lin = srgb_to_linear(out)
+    elif src_space == "dwg_intermediate":
+        lin = dwg_intermediate_to_linear_srgb(out)
+    else:
+        lin = out
+
+    # Step 2: linear_srgb -> dst
+    if dst_space == "linear_srgb":
+        res = lin
+    elif dst_space == "srgb_display":
+        res = linear_to_srgb(lin, clip=clip_output)
+    else:
+        res = linear_srgb_to_dwg_intermediate(lin)
+
+    return np.clip(res, 0.0, 1.0) if clip_output else res
 
 
 def compute_rec709_luma(rgb: np.ndarray) -> np.ndarray:

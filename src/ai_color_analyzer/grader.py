@@ -12,15 +12,16 @@ from typing import Any
 
 import numpy as np
 import PyOpenColorIO as OCIO
-from PIL import Image, ImageOps
+from PIL import Image
 
 from .color_math import (
+    VALID_COLOR_SPACES,
     compute_rec709_luma,
-    linear_to_srgb,
+    convert_color_space,
     srgb_to_hsl,
     srgb_to_hsv,
-    srgb_to_linear,
 )
+from .media_io import load_image
 
 # Standard 8 Lightroom HSL anchor hues in degrees
 _LR_HSL_BANDS: list[tuple[str, float]] = [
@@ -38,6 +39,18 @@ _OCIO_STYLES = {
     "video": OCIO.GradingStyle.GRADING_VIDEO,
     "lin": OCIO.GradingStyle.GRADING_LIN,
     "log": OCIO.GradingStyle.GRADING_LOG,
+}
+
+_WORKSPACE_DEFAULT_OCIO_STYLE = {
+    "srgb_display": "video",
+    "linear_srgb": "lin",
+    "dwg_intermediate": "log",
+}
+
+_STYLE_TO_EXEC_SPACE = {
+    "video": "srgb_display",
+    "lin": "linear_srgb",
+    "log": "dwg_intermediate",
 }
 
 _RAW_CONFIG = OCIO.Config.CreateRaw()
@@ -136,8 +149,8 @@ def _interpolate_sparse_periodic(anchors: list[tuple[float, float]], base_val: f
 # ==================== Node Executors ====================
 
 
-def _apply_wb_node(arr: np.ndarray, node: dict[str, Any]) -> np.ndarray:
-    """Linear-light white balance adjustment via temp_shift/tint_shift [-100..100] or rg_gain/bg_gain."""
+def _apply_wb_node(arr: np.ndarray, node: dict[str, Any], *, working_space: str) -> np.ndarray:
+    """Linear-light white balance adjustment without intermediate clipping."""
     temp = float(node.get("temp_shift", 0.0))
     tint = float(node.get("tint_shift", 0.0))
     rg_gain = node.get("rg_gain")
@@ -156,14 +169,26 @@ def _apply_wb_node(arr: np.ndarray, node: dict[str, Any]) -> np.ndarray:
     norm = 0.2126 * r_mul + 0.7152 * g_mul + 0.0722 * b_mul
     gains = np.array([r_mul / norm, g_mul / norm, b_mul / norm], dtype=np.float32)
 
-    lin = srgb_to_linear(arr)
+    if working_space == "linear_srgb":
+        return (arr * gains[None, :]).astype(np.float32)
+
+    lin = convert_color_space(arr, working_space, "linear_srgb", clip_output=False)
     lin_out = lin * gains[None, :]
-    return linear_to_srgb(lin_out).astype(np.float32)
+    return convert_color_space(lin_out, "linear_srgb", working_space, clip_output=False).astype(np.float32)
 
 
-def _apply_hsl_node(arr: np.ndarray, node: dict[str, Any]) -> np.ndarray:
-    """Lightroom-compatible 8-band HSL (red, orange, yellow, green, aqua, blue, purple, magenta)."""
-    hsl = srgb_to_hsl(arr)  # (N, 3): H in [0,360), S in [0,1], L in [0,1]
+def _apply_hsl_node(arr: np.ndarray, node: dict[str, Any], *, working_space: str) -> np.ndarray:
+    """Lightroom-compatible 8-band HSL preserving HDR highlight headroom (> 1.0)."""
+    srgb_arr = (
+        arr
+        if working_space == "srgb_display"
+        else convert_color_space(arr, working_space, "srgb_display", clip_output=False).astype(np.float32)
+    )
+    peak = np.max(srgb_arr, axis=-1, keepdims=True)
+    hdr_scale = np.where(peak > 1.0, peak, 1.0).astype(np.float32)
+    sdr_in = np.clip(srgb_arr / hdr_scale, 0.0, 1.0)
+
+    hsl = srgb_to_hsl(sdr_in)  # (N, 3): H in [0,360), S in [0,1], L in [0,1]
     h = hsl[..., 0]
     s = hsl[..., 1]
     l = hsl[..., 2]
@@ -200,27 +225,29 @@ def _apply_hsl_node(arr: np.ndarray, node: dict[str, Any]) -> np.ndarray:
         delta_s += w * (s_adj / 100.0)
         delta_l += w * (l_adj / 100.0 * 0.35)
 
-    # Apply hue shift
     new_h = (h + delta_h) % 360.0
-
-    # Apply saturation scale (positive pushes toward 1, negative scales toward 0; protects neutrals)
     new_s = np.where(
         delta_s >= 0.0,
         s + (1.0 - s) * np.clip(delta_s, 0.0, 1.0) * np.clip(s * 3.5, 0.0, 1.0),
         s * (1.0 + np.clip(delta_s, -1.0, 0.0)),
     )
-
-    # Apply luminance weighted by pixel saturation so pure gray is untouched
     sat_gate = np.clip(s * 2.5, 0.0, 1.0)
     new_l = l + delta_l * sat_gate * (1.0 - np.abs(2.0 * l - 1.0) * 0.65)
 
-    return _hsl_to_srgb_vec(new_h, new_s, new_l)
+    graded_srgb = _hsl_to_srgb_vec(new_h, new_s, new_l) * hdr_scale
+    if working_space == "srgb_display":
+        return graded_srgb.astype(np.float32)
+    return convert_color_space(graded_srgb, "srgb_display", working_space, clip_output=False).astype(np.float32)
 
 
-def _build_ocio_transform(node: dict[str, Any]) -> tuple[OCIO.Transform, str]:
+def _build_ocio_transform(
+    node: dict[str, Any],
+    *,
+    default_style: str = "video",
+) -> tuple[OCIO.Transform, str]:
     """Build a single OCIO Transform from primaries, rgb_curves, hue_curves, or rgb_mixer node."""
     ntype = node["type"]
-    style_name = node.get("style", "video")
+    style_name = node.get("style") or default_style
     if style_name not in _OCIO_STYLES:
         raise ValueError(f"Unsupported OCIO grading style '{style_name}'. Use 'video', 'lin', or 'log'.")
     style = _OCIO_STYLES[style_name]
@@ -298,17 +325,22 @@ def _build_ocio_transform(node: dict[str, Any]) -> tuple[OCIO.Transform, str]:
             float(mat[2][0]), float(mat[2][1]), float(mat[2][2]), 0.0,
             0.0, 0.0, 0.0, 1.0,
         ]
-        return OCIO.MatrixTransform(m44), "video"
+        return OCIO.MatrixTransform(m44), default_style
 
     raise ValueError(f"Not an OCIO transform node: {ntype}")
 
 
-def _compute_qualifier_mask(arr: np.ndarray, node: dict[str, Any]) -> np.ndarray:
+def _compute_qualifier_mask(arr: np.ndarray, node: dict[str, Any], *, working_space: str) -> np.ndarray:
     """Compute per-pixel soft HSL + Luma qualifier alpha mask in [0, 1]."""
+    key_rgb = (
+        np.clip(arr, 0.0, 1.0)
+        if working_space == "srgb_display"
+        else convert_color_space(arr, working_space, "srgb_display", clip_output=True)
+    )
     mask = np.ones(arr.shape[0], dtype=np.float32)
 
     if "hue_center" in node:
-        hsv = srgb_to_hsv(arr)
+        hsv = srgb_to_hsv(key_rgb)
         h = hsv[..., 0]
         center = float(node["hue_center"]) % 360.0
         half_w = float(node.get("hue_width", 40.0)) * 0.5
@@ -318,7 +350,7 @@ def _compute_qualifier_mask(arr: np.ndarray, node: dict[str, Any]) -> np.ndarray
         mask *= hue_m.astype(np.float32)
 
     if any(k in node for k in ("sat_min", "sat_max")):
-        hsv = srgb_to_hsv(arr)
+        hsv = srgb_to_hsv(key_rgb)
         s = hsv[..., 1]
         s_min = float(node.get("sat_min", 0.0))
         s_max = float(node.get("sat_max", 1.0))
@@ -328,7 +360,7 @@ def _compute_qualifier_mask(arr: np.ndarray, node: dict[str, Any]) -> np.ndarray
         mask *= (low_m * high_m).astype(np.float32)
 
     if any(k in node for k in ("luma_min", "luma_max")):
-        luma = compute_rec709_luma(arr)
+        luma = compute_rec709_luma(key_rgb)
         l_min = float(node.get("luma_min", 0.0))
         l_max = float(node.get("luma_max", 1.0))
         l_f = max(1e-3, float(node.get("luma_feather", 0.08)))
@@ -342,58 +374,88 @@ def _compute_qualifier_mask(arr: np.ndarray, node: dict[str, Any]) -> np.ndarray
     return np.clip(mask, 0.0, 1.0)
 
 
-def apply_node_chain(rgb_flat_f32: np.ndarray, nodes: list[dict[str, Any]]) -> np.ndarray:
-    """Apply a list of per-pixel color grading nodes to a contiguous float32 (N, 3) array."""
-    arr = np.ascontiguousarray(rgb_flat_f32, dtype=np.float32)
+def apply_node_chain(
+    rgb_flat_f32: np.ndarray,
+    nodes: list[dict[str, Any]],
+    *,
+    working_space: str = "srgb_display",
+    input_space: str | None = None,
+    output_space: str | None = None,
+    clip_output: bool = True,
+) -> np.ndarray:
+    """Apply a list of per-pixel grading nodes in a unified unclipped float32 working space."""
+    if working_space not in VALID_COLOR_SPACES:
+        raise ValueError(f"Unsupported working_space={working_space!r}; choose from {VALID_COLOR_SPACES}")
 
+    arr = np.ascontiguousarray(rgb_flat_f32, dtype=np.float32)
+    if input_space is not None and input_space != working_space:
+        arr = np.ascontiguousarray(
+            convert_color_space(arr, input_space, working_space, clip_output=False),
+            dtype=np.float32,
+        )
+
+    default_style = _WORKSPACE_DEFAULT_OCIO_STYLE[working_space]
     i = 0
     while i < len(nodes):
         node = nodes[i]
         ntype = node.get("type")
 
         if ntype == "wb":
-            arr = _apply_wb_node(arr, node)
+            arr = _apply_wb_node(arr, node, working_space=working_space)
             i += 1
         elif ntype == "hsl":
-            arr = _apply_hsl_node(arr, node)
+            arr = _apply_hsl_node(arr, node, working_space=working_space)
             i += 1
         elif ntype == "qualifier":
-            alpha = _compute_qualifier_mask(arr, node)
+            alpha = _compute_qualifier_mask(arr, node, working_space=working_space)
             sub_nodes = node.get("nodes", [])
             if sub_nodes:
-                graded = apply_node_chain(arr.copy(), sub_nodes)
+                graded = apply_node_chain(
+                    arr.copy(),
+                    sub_nodes,
+                    working_space=working_space,
+                    input_space=working_space,
+                    output_space=working_space,
+                    clip_output=False,
+                )
                 arr = arr * (1.0 - alpha[:, None]) + graded * alpha[:, None]
             i += 1
         elif ntype in ("primaries", "rgb_curves", "hue_curves", "rgb_mixer"):
-            # Batch contiguous OCIO transforms with the same style
-            first_tf, batch_style = _build_ocio_transform(node)
+            first_tf, batch_style = _build_ocio_transform(node, default_style=default_style)
             group = OCIO.GroupTransform()
             group.appendTransform(first_tf)
             j = i + 1
             while j < len(nodes) and nodes[j].get("type") in ("primaries", "rgb_curves", "hue_curves", "rgb_mixer"):
-                nxt_style = nodes[j].get("style", "video")
-                if nodes[j].get("type") == "rgb_mixer":
-                    nxt_style = "video"
+                nxt_style = nodes[j].get("style") or default_style
                 if nxt_style != batch_style:
                     break
-                nxt_tf, _ = _build_ocio_transform(nodes[j])
+                nxt_tf, _ = _build_ocio_transform(nodes[j], default_style=default_style)
                 group.appendTransform(nxt_tf)
                 j += 1
 
             proc = _RAW_CONFIG.getProcessor(group).getDefaultCPUProcessor()
-            if batch_style == "lin":
-                work = np.ascontiguousarray(srgb_to_linear(arr), dtype=np.float32)
-                proc.applyRGB(work)
-                arr = linear_to_srgb(work).astype(np.float32)
-            else:
+            exec_space = _STYLE_TO_EXEC_SPACE.get(batch_style, working_space)
+            if exec_space == working_space:
                 work = np.ascontiguousarray(arr, dtype=np.float32)
                 proc.applyRGB(work)
-                arr = np.clip(work, 0.0, 1.0).astype(np.float32)
+                arr = work
+            else:
+                work = np.ascontiguousarray(
+                    convert_color_space(arr, working_space, exec_space, clip_output=False),
+                    dtype=np.float32,
+                )
+                proc.applyRGB(work)
+                arr = convert_color_space(work, exec_space, working_space, clip_output=False).astype(np.float32)
             i = j
         else:
             raise ValueError(f"Unknown grading node type: {ntype}")
 
-    return np.clip(arr, 0.0, 1.0).astype(np.float32)
+    if output_space is not None and output_space != working_space:
+        arr = convert_color_space(arr, working_space, output_space, clip_output=clip_output).astype(np.float32)
+    elif clip_output:
+        arr = np.clip(arr, 0.0, 1.0).astype(np.float32)
+
+    return arr
 
 
 # ==================== Spatial Post-Effects (Render Only) ====================
@@ -451,28 +513,44 @@ def grade_image(
     output_path: str | Path,
     nodes: list[dict[str, Any]],
     *,
+    working_space: str = "srgb_display",
+    output_space: str = "srgb_display",
     post_effects: dict[str, Any] | None = None,
     quality: int = 95,
 ) -> dict[str, Any]:
-    """Apply a grading node chain directly to an image and render the final file."""
-    src = Path(image_path).resolve()
-    if not src.exists():
-        raise FileNotFoundError(f"Source image not found: {src}")
+    """Apply a grading node chain to a raster or camera RAW image in a unified working space."""
+    if working_space not in VALID_COLOR_SPACES:
+        raise ValueError(f"Unsupported working_space={working_space!r}; choose from {VALID_COLOR_SPACES}")
+    if output_space not in VALID_COLOR_SPACES:
+        raise ValueError(f"Unsupported output_space={output_space!r}; choose from {VALID_COLOR_SPACES}")
 
+    src = Path(image_path).resolve()
     dst = Path(output_path).resolve()
     dst.parent.mkdir(parents=True, exist_ok=True)
 
-    with Image.open(src) as img:
-        img = ImageOps.exif_transpose(img).convert("RGB")
-        w, h = img.size
-        arr = np.asarray(img, dtype=np.float32) / 255.0
+    # Decode directly into linear_srgb for RAW or when linear_srgb/dwg_intermediate is requested
+    io_space = "linear_srgb" if working_space in ("linear_srgb", "dwg_intermediate") else "srgb_display"
+    arr, meta = load_image(src, max_dim=0, working_space=io_space, dtype=np.float32)
+    h, w, _ = arr.shape
 
-    flat = arr.reshape(-1, 3)
-    graded_flat = apply_node_chain(flat, nodes)
+    graded_flat = apply_node_chain(
+        arr.reshape(-1, 3),
+        nodes,
+        working_space=working_space,
+        input_space=io_space,
+        output_space=output_space,
+        clip_output=True,
+    )
     graded_hwc = graded_flat.reshape(h, w, 3)
     graded_hwc = _apply_post_effects(graded_hwc, post_effects)
 
-    out_u8 = np.clip(np.round(graded_hwc * 255.0), 0, 255).astype(np.uint8)
+    # Ensure display encoding for 8-bit PNG/JPEG output
+    if output_space != "srgb_display":
+        display_hwc = convert_color_space(graded_hwc, output_space, "srgb_display", clip_output=True)
+    else:
+        display_hwc = graded_hwc
+
+    out_u8 = np.clip(np.round(display_hwc * 255.0), 0, 255).astype(np.uint8)
     out_img = Image.fromarray(out_u8, mode="RGB")
 
     ext = dst.suffix.lower()
@@ -486,6 +564,10 @@ def grade_image(
     return {
         "source": str(src),
         "output": str(dst),
+        "is_raw": bool(meta["is_raw"]),
+        "input_space": io_space,
+        "working_space": working_space,
+        "output_space": output_space,
         "resolution": [w, h],
         "node_count": len(nodes),
         "applied_post_effects": list(post_effects.keys()) if post_effects else [],
@@ -498,11 +580,17 @@ def export_cube_lut(
     *,
     size: int = 33,
     title: str = "AI Color Scope Grade",
+    working_space: str = "srgb_display",
+    input_space: str = "srgb_display",
+    output_space: str = "srgb_display",
     post_effects: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Bake all per-pixel grading nodes into a standard DaVinci-compatible .cube 3D LUT."""
+    """Bake per-pixel grading nodes into a standard .cube 3D LUT with explicit color-space metadata."""
     if size < 2 or size > 129:
         raise ValueError("LUT size must be between 2 and 129 (typically 33 or 65).")
+    for label, sp in (("working_space", working_space), ("input_space", input_space), ("output_space", output_space)):
+        if sp not in VALID_COLOR_SPACES:
+            raise ValueError(f"Unsupported {label}={sp!r}; choose from {VALID_COLOR_SPACES}")
 
     dst = Path(output_cube_path).resolve()
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -512,10 +600,20 @@ def export_cube_lut(
     bb, gg, rr = np.meshgrid(axis, axis, axis, indexing="ij")
     lattice = np.stack([rr.ravel(), gg.ravel(), bb.ravel()], axis=-1)
 
-    baked = apply_node_chain(lattice, nodes)
+    baked = apply_node_chain(
+        lattice,
+        nodes,
+        working_space=working_space,
+        input_space=input_space,
+        output_space=output_space,
+        clip_output=True,
+    )
 
     header = [
         "# Generated by AI Color Scope (OpenColorIO + NumPy)",
+        f"# INPUT_SPACE: {input_space}",
+        f"# WORKING_SPACE: {working_space}",
+        f"# OUTPUT_SPACE: {output_space}",
         f'TITLE "{title}"',
         f"LUT_3D_SIZE {size}",
         "DOMAIN_MIN 0.0 0.0 0.0",
@@ -531,5 +629,8 @@ def export_cube_lut(
         "size": size,
         "entries": int(size**3),
         "node_count": len(nodes),
+        "input_space": input_space,
+        "working_space": working_space,
+        "output_space": output_space,
         "skipped_spatial_post_effects": skipped,
     }
