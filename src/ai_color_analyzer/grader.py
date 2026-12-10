@@ -17,11 +17,14 @@ from PIL import Image
 from .color_math import (
     _SRGB_TO_XYZ,
     VALID_COLOR_SPACES,
-    compress_gamut_aces13,
+    build_icc_profile_bytes,
     compute_rec709_luma,
     convert_color_space,
+    from_working_linear,
+    space_luma_weights,
     srgb_to_hsl,
     srgb_to_hsv,
+    to_working_linear,
 )
 from .media_io import is_raw_file, load_image, save_image
 
@@ -63,16 +66,10 @@ _ACES2_SDR_PROCESSOR: OCIO.CPUProcessor | None = None
 
 
 def _get_aces2_sdr_processor() -> OCIO.CPUProcessor:
-    """Lazy-cached OCIO 2.6 ACES 2.0 SDR 100-nit Rec.709 tone-scale CPU processor."""
+    """Lazy-cached OCIO 2.6 ACES 2.0 SDR 100-nit Rec.709 processor (input: linear ACES AP0 -> output: linear sRGB)."""
     global _ACES2_SDR_PROCESSOR
     if _ACES2_SDR_PROCESSOR is None:
         xyz_to_srgb_m = np.linalg.inv(_SRGB_TO_XYZ)
-        m_fwd = [
-            float(_SRGB_TO_XYZ[0, 0]), float(_SRGB_TO_XYZ[0, 1]), float(_SRGB_TO_XYZ[0, 2]), 0.0,
-            float(_SRGB_TO_XYZ[1, 0]), float(_SRGB_TO_XYZ[1, 1]), float(_SRGB_TO_XYZ[1, 2]), 0.0,
-            float(_SRGB_TO_XYZ[2, 0]), float(_SRGB_TO_XYZ[2, 1]), float(_SRGB_TO_XYZ[2, 2]), 0.0,
-            0.0, 0.0, 0.0, 1.0,
-        ]
         m_inv = [
             float(xyz_to_srgb_m[0, 0]), float(xyz_to_srgb_m[0, 1]), float(xyz_to_srgb_m[0, 2]), 0.0,
             float(xyz_to_srgb_m[1, 0]), float(xyz_to_srgb_m[1, 1]), float(xyz_to_srgb_m[1, 2]), 0.0,
@@ -80,10 +77,6 @@ def _get_aces2_sdr_processor() -> OCIO.CPUProcessor:
             0.0, 0.0, 0.0, 1.0,
         ]
         g = OCIO.GroupTransform()
-        g.appendTransform(OCIO.MatrixTransform(m_fwd))
-        t_inv = OCIO.BuiltinTransform("UTILITY - ACES-AP0_to_CIE-XYZ-D65_BFD")
-        t_inv.setDirection(OCIO.TransformDirection.TRANSFORM_DIR_INVERSE)
-        g.appendTransform(t_inv)
         g.appendTransform(OCIO.BuiltinTransform("ACES-OUTPUT - ACES2065-1_to_CIE-XYZ-D65 - SDR-100nit-REC709_2.0"))
         g.appendTransform(OCIO.MatrixTransform(m_inv))
         _ACES2_SDR_PROCESSOR = _RAW_CONFIG.getProcessor(g).getDefaultCPUProcessor()
@@ -184,28 +177,19 @@ def _interpolate_sparse_periodic(anchors: list[tuple[float, float]], base_val: f
 
 
 def _apply_soft_clip_node(arr: np.ndarray, node: dict[str, Any], *, working_space: str) -> np.ndarray:
-    """C1-continuous endpoint soft shoulder (highlight roll-off), shadow toe, and optional ACES 2.0 roll-off.
-
-    Parameters (all optional, bakeable 1:1 into .cube):
-    - tone_mapper: "aces2" applies OCIO 2.6 ACES 2.0 SDR-100nit-REC709_2.0 before manual endpoint shaping.
-    - high_knee: Display-normalized onset (e.g. 0.68 = 68 IRE). Identity below knee.
-    - high_ceil: Asymptotic top ceiling (e.g. 0.88 = 88 IRE). Compress HDR >1.0 smoothly below ceiling.
-    - highlight_desat: Path-to-white filmic desaturation weight on shoulder [0..1] (default 0.2).
-    - low_knee: Display-normalized shadow onset (e.g. 0.14 = 14 IRE). Identity above knee.
-    - low_floor: Asymptotic soft black floor (e.g. 0.025 = 2.5 IRE), eliminating harsh 0 IRE crush.
-    """
+    """C1-continuous endpoint soft shoulder (highlight roll-off), shadow toe, and optional ACES 2.0 roll-off."""
     work = arr
     if node.get("tone_mapper") == "aces2":
-        lin = (
+        ap0 = (
             work.copy()
-            if working_space == "linear_srgb"
-            else np.ascontiguousarray(convert_color_space(work, working_space, "linear_srgb", clip_output=False), dtype=np.float32)
+            if working_space == "aces_ap0"
+            else np.ascontiguousarray(convert_color_space(work, working_space, "aces_ap0", clip_output=False), dtype=np.float32)
         )
-        _get_aces2_sdr_processor().applyRGB(lin)
+        _get_aces2_sdr_processor().applyRGB(ap0)
         work = (
-            lin
+            ap0
             if working_space == "linear_srgb"
-            else convert_color_space(lin, "linear_srgb", working_space, clip_output=False).astype(np.float32)
+            else convert_color_space(ap0, "linear_srgb", working_space, clip_output=False).astype(np.float32)
         )
 
     high_knee = node.get("high_knee")
@@ -213,10 +197,12 @@ def _apply_soft_clip_node(arr: np.ndarray, node: dict[str, Any], *, working_spac
     if high_knee is None and low_knee is None:
         return work.astype(np.float32, copy=False)
 
-    srgb = (
+    # Display P3 and sRGB share exact [0, 1] display OETF while Display P3 preserves wider gamut natively
+    curve_space = working_space if working_space in ("srgb_display", "display_p3") else "display_p3"
+    disp = (
         work.copy()
-        if working_space == "srgb_display"
-        else convert_color_space(work, working_space, "srgb_display", clip_output=False).astype(np.float32)
+        if working_space == curve_space
+        else convert_color_space(work, working_space, curve_space, clip_output=False).astype(np.float32)
     )
 
     if high_knee is not None:
@@ -224,39 +210,32 @@ def _apply_soft_clip_node(arr: np.ndarray, node: dict[str, Any], *, working_spac
         hc = float(node.get("high_ceil", 1.0))
         span_hi = max(1e-4, hc - hk)
         desat = float(np.clip(node.get("highlight_desat", 0.20), 0.0, 1.0))
-        peak = np.max(srgb, axis=-1)
+        peak = np.max(disp, axis=-1)
         above = peak > hk
         if np.any(above):
             d_hi = np.maximum(0.0, peak - hk)
             comp_frac = d_hi / (d_hi + span_hi)
             peak_new = hk + span_hi * comp_frac
             ratio = np.where(above, peak_new / np.maximum(peak, 1e-6), 1.0).astype(np.float32)
-            srgb = srgb * ratio[:, None]
+            disp = disp * ratio[:, None]
             if desat > 0.0:
                 blend = np.where(above, desat * comp_frac, 0.0).astype(np.float32)
-                srgb = srgb * (1.0 - blend[:, None]) + peak_new[:, None] * blend[:, None]
+                disp = disp * (1.0 - blend[:, None]) + peak_new[:, None] * blend[:, None]
 
     if low_knee is not None:
         lk = float(low_knee)
         lf = float(node.get("low_floor", 0.0))
         span_lo = max(1e-4, lk - lf)
-        d_lo = np.maximum(0.0, lk - srgb)
-        srgb = np.where(srgb < lk, lk - span_lo * (d_lo / (d_lo + span_lo)), srgb)
+        d_lo = np.maximum(0.0, lk - disp)
+        disp = np.where(disp < lk, lk - span_lo * (d_lo / (d_lo + span_lo)), disp)
 
-    if working_space == "srgb_display":
-        return srgb.astype(np.float32, copy=False)
-    return convert_color_space(srgb, "srgb_display", working_space, clip_output=False).astype(np.float32)
+    if working_space == curve_space:
+        return disp.astype(np.float32, copy=False)
+    return convert_color_space(disp, curve_space, working_space, clip_output=False).astype(np.float32)
 
 
 def _apply_subtractive_node(arr: np.ndarray, node: dict[str, Any], *, working_space: str) -> np.ndarray:
-    """Orthogonal optical subtractive density & CMY/printer-point filtration in unclipped linear light.
-
-    Supports:
-    - density: Beer-Lambert chromatic absorption (-1.0..+2.0). Neutral grays (cmax == cmin) remain untouched.
-    - cyan / magenta / yellow: subtractive filtration stops (2^-c, 2^-m, 2^-y).
-    - printer_points: Cineon 12-pts/stop RGB log exposure shifts ([r, g, b] or scalar).
-    - preserve_luma: if True, luminance-normalizes CMY/printer gains while preserving density absorption.
-    """
+    """Orthogonal optical subtractive density & CMY/printer-point filtration in native linear working primaries."""
     density = float(node.get("density", 0.0))
     cyan = float(node.get("cyan", 0.0))
     magenta = float(node.get("magenta", 0.0))
@@ -271,11 +250,8 @@ def _apply_subtractive_node(arr: np.ndarray, node: dict[str, Any], *, working_sp
     else:
         pr, pg, pb = float(pts[0]), float(pts[1]), float(pts[2])
 
-    lin = (
-        arr
-        if working_space == "linear_srgb"
-        else convert_color_space(arr, working_space, "linear_srgb", clip_output=False).astype(np.float32)
-    )
+    lin = to_working_linear(arr, working_space).astype(np.float32, copy=False)
+    luma_w = space_luma_weights(working_space)
 
     if any(v != 0.0 for v in (cyan, magenta, yellow, pr, pg, pb)):
         gains = np.array(
@@ -287,27 +263,24 @@ def _apply_subtractive_node(arr: np.ndarray, node: dict[str, Any], *, working_sp
             dtype=np.float32,
         )
         if preserve_luma:
-            norm = float(0.2126 * gains[0] + 0.7152 * gains[1] + 0.0722 * gains[2])
+            norm = float(np.dot(luma_w, gains))
             if norm > 1e-6:
                 gains = gains / norm
         lin = (lin * gains[None, :]).astype(np.float32, copy=False)
 
     if density != 0.0:
-        lin_pos = np.maximum(lin, 0.0)
-        cmax = np.max(lin_pos, axis=-1)
-        cmin = np.min(lin_pos, axis=-1)
+        cmax = np.maximum(np.max(lin, axis=-1), 0.0)
+        cmin = np.maximum(np.min(lin, axis=-1), 0.0)
         purity = np.where(cmax > 1e-6, (cmax - cmin) / np.maximum(cmax, 1e-6), 0.0)
         exponent = np.clip(-density * 0.9 * (purity ** 1.2), -6.0, 2.5)
         atten = np.exp(exponent).astype(np.float32)
         lin = (lin * atten[:, None]).astype(np.float32, copy=False)
 
-    if working_space == "linear_srgb":
-        return lin.astype(np.float32, copy=False)
-    return convert_color_space(lin, "linear_srgb", working_space, clip_output=False).astype(np.float32)
+    return from_working_linear(lin, working_space, clip=False).astype(np.float32, copy=False)
 
 
 def _apply_wb_node(arr: np.ndarray, node: dict[str, Any], *, working_space: str) -> np.ndarray:
-    """Linear-light white balance adjustment without intermediate clipping."""
+    """Linear-light white balance adjustment directly in native working primaries without sRGB excursion."""
     temp = float(node.get("temp_shift", 0.0))
     tint = float(node.get("tint_shift", 0.0))
     rg_gain = node.get("rg_gain")
@@ -322,28 +295,27 @@ def _apply_wb_node(arr: np.ndarray, node: dict[str, Any], *, working_space: str)
         b_mul = 2.0 ** (-0.45 * temp / 100.0)
         g_mul = 2.0 ** (-0.35 * tint / 100.0)
 
-    # Normalize luminance preservation for neutral gray
-    norm = 0.2126 * r_mul + 0.7152 * g_mul + 0.0722 * b_mul
+    # Normalize luminance preservation in the native linear primaries of `working_space`
+    luma_w = space_luma_weights(working_space)
+    norm = float(luma_w[0] * r_mul + luma_w[1] * g_mul + luma_w[2] * b_mul)
     gains = np.array([r_mul / norm, g_mul / norm, b_mul / norm], dtype=np.float32)
 
-    if working_space == "linear_srgb":
-        return (arr * gains[None, :]).astype(np.float32)
-
-    lin = convert_color_space(arr, working_space, "linear_srgb", clip_output=False)
+    lin = to_working_linear(arr, working_space)
     lin_out = lin * gains[None, :]
-    return convert_color_space(lin_out, "linear_srgb", working_space, clip_output=False).astype(np.float32)
+    return from_working_linear(lin_out, working_space, clip=False).astype(np.float32, copy=False)
 
 
 def _apply_hsl_node(arr: np.ndarray, node: dict[str, Any], *, working_space: str) -> np.ndarray:
-    """Lightroom-compatible 8-band HSL preserving HDR highlight headroom (> 1.0)."""
-    srgb_arr = (
+    """Lightroom-compatible 8-band HSL preserving wide-gamut Display P3 & HDR highlight headroom."""
+    disp_space = working_space if working_space in ("srgb_display", "display_p3") else "display_p3"
+    disp_arr = (
         arr
-        if working_space == "srgb_display"
-        else convert_color_space(arr, working_space, "srgb_display", clip_output=False).astype(np.float32)
+        if working_space == disp_space
+        else convert_color_space(arr, working_space, disp_space, clip_output=False).astype(np.float32)
     )
-    peak = np.max(srgb_arr, axis=-1, keepdims=True)
+    peak = np.max(disp_arr, axis=-1, keepdims=True)
     hdr_scale = np.where(peak > 1.0, peak, 1.0).astype(np.float32)
-    sdr_in = np.clip(srgb_arr / hdr_scale, 0.0, 1.0)
+    sdr_in = np.clip(disp_arr / hdr_scale, 0.0, 1.0)
 
     hsl = srgb_to_hsl(sdr_in)  # (N, 3): H in [0,360), S in [0,1], L in [0,1]
     h = hsl[..., 0]
@@ -391,10 +363,10 @@ def _apply_hsl_node(arr: np.ndarray, node: dict[str, Any], *, working_space: str
     sat_gate = np.clip(s * 2.5, 0.0, 1.0)
     new_l = l + delta_l * sat_gate * (1.0 - np.abs(2.0 * l - 1.0) * 0.65)
 
-    graded_srgb = _hsl_to_srgb_vec(new_h, new_s, new_l) * hdr_scale
-    if working_space == "srgb_display":
-        return graded_srgb.astype(np.float32)
-    return convert_color_space(graded_srgb, "srgb_display", working_space, clip_output=False).astype(np.float32)
+    graded_disp = _hsl_to_srgb_vec(new_h, new_s, new_l) * hdr_scale
+    if working_space == disp_space:
+        return graded_disp.astype(np.float32)
+    return convert_color_space(graded_disp, disp_space, working_space, clip_output=False).astype(np.float32)
 
 
 def _build_ocio_transform(
@@ -515,12 +487,17 @@ def _build_ocio_transform(
 
 
 def _compute_qualifier_mask(arr: np.ndarray, node: dict[str, Any], *, working_space: str) -> np.ndarray:
-    """Compute per-pixel soft HSL + Luma qualifier alpha mask in [0, 1]."""
-    key_rgb = (
-        np.clip(arr, 0.0, 1.0)
-        if working_space == "srgb_display"
-        else convert_color_space(arr, working_space, "srgb_display", clip_output=True)
+    """Compute per-pixel soft HSL + Luma qualifier alpha mask preserving HDR & Display P3 headroom."""
+    disp_space = working_space if working_space in ("srgb_display", "display_p3") else "display_p3"
+    disp_rgb = (
+        arr
+        if working_space == disp_space
+        else convert_color_space(arr, working_space, disp_space, clip_output=False)
     )
+    peak = np.max(disp_rgb, axis=-1, keepdims=True)
+    hdr_scale = np.where(peak > 1.0, peak, 1.0).astype(np.float32)
+    # Normalize HDR > 1.0 into [0, 1] for HSV hue/sat keying without clipping highlights
+    key_rgb = np.clip(disp_rgb / hdr_scale, 0.0, 1.0).astype(np.float32)
     mask = np.ones(arr.shape[0], dtype=np.float32)
 
     if "hue_center" in node:
@@ -765,15 +742,17 @@ def grade_image(
             clip_output=True,
         )
     graded_hwc = graded_flat.reshape(h, w, 3)
-    graded_hwc = _apply_post_effects(graded_hwc, post_effects)
+    # Map to a display-referred target space BEFORE spatial post-effects so vignette & grain have uniform perceptual scale
+    file_space = output_space if output_space in ("srgb_display", "display_p3") else "srgb_display"
+    file_hwc = (
+        graded_hwc
+        if output_space == file_space
+        else convert_color_space(graded_hwc, output_space, file_space, clip_output=True, gamut_compress=True)
+    )
+    file_hwc = _apply_post_effects(file_hwc, post_effects)
 
-    # Keep Display P3 / sRGB display outputs directly; map scene/log outputs to srgb_display for file writing
-    if output_space not in ("srgb_display", "display_p3"):
-        file_hwc = convert_color_space(graded_hwc, output_space, "srgb_display", clip_output=True, gamut_compress=True)
-    else:
-        file_hwc = graded_hwc
-
-    written_bit_depth = save_image(dst, file_hwc, quality=quality, bit_depth=bit_depth)
+    icc_profile = build_icc_profile_bytes(file_space)
+    written_bit_depth = save_image(dst, file_hwc, quality=quality, bit_depth=bit_depth, icc_profile=icc_profile)
 
     out_info: dict[str, Any] = {
         "source": str(src),
@@ -782,6 +761,8 @@ def grade_image(
         "input_space": meta["source_space"] if meta["is_raw"] else io_space,
         "working_space": working_space,
         "output_space": output_space,
+        "file_output_space": file_space,
+        "icc_embedded": bool(icc_profile),
         "bit_depth": written_bit_depth,
         "resolution": [w, h],
         "node_count": len(nodes),
@@ -790,6 +771,8 @@ def grade_image(
     if meta["is_raw"]:
         out_info["raw_highlight_mode"] = raw_highlight_mode
         out_info["out_of_srgb_gamut_pct"] = meta.get("out_of_srgb_gamut_pct", 0.0)
+        out_info["headroom_pixels_pct"] = meta.get("headroom_pixels_pct", 0.0)
+        out_info["raw_peak_linear"] = meta.get("raw_peak_linear", 1.0)
     return out_info
 
 

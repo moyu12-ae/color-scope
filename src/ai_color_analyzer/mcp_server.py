@@ -51,8 +51,9 @@ def analyze_image_colors(
     warper_space: str = "hsv",
     palette_count: int = 6,
     histogram_bins: int = 16,
+    raw_highlight_mode: str = "blend",
 ) -> dict[str, Any]:
-    """Analyze a single raster or camera RAW image and return pure objective color science measurements.
+    """Analyze a single raster, ICC-tagged 16-bit TIFF, or camera RAW image and return objective color science measurements.
 
     Args:
         image_path: Absolute or relative path to the image or camera RAW file (.dng/.cr2/.arw/.nef/...).
@@ -64,6 +65,7 @@ def analyze_image_colors(
         warper_space: Color Warper coordinate space ("hsv" or "oklab").
         palette_count: Number of MMCQ dominant colors to extract (default 6).
         histogram_bins: Number of histogram bins per channel (default 16).
+        raw_highlight_mode: Camera RAW highlight recovery ("blend", "headroom" for +2 EV unclipped float32, "clip", "ignore").
     """
     return analyze_image(
         image_path,
@@ -76,6 +78,7 @@ def analyze_image_colors(
         histogram_bins=histogram_bins,
         detail=detail,
         include_visual_payload=False,
+        raw_highlight_mode=raw_highlight_mode,
     )
 
 
@@ -91,6 +94,7 @@ def compare_image_colors(
     warper_pivot_deg: float = 0.0,
     warper_space: str = "hsv",
     palette_count: int = 6,
+    raw_highlight_mode: str = "blend",
 ) -> dict[str, Any]:
     """Compare a target image against a reference image and return objective Delta (target - reference).
 
@@ -105,6 +109,7 @@ def compare_image_colors(
         warper_pivot_deg: Color Warper pivot angle in degrees.
         warper_space: Color Warper coordinate space ("hsv" or "oklab").
         palette_count: Number of dominant colors per image.
+        raw_highlight_mode: Camera RAW highlight recovery ("blend", "headroom", "clip", "ignore").
     """
     return compare_images(
         reference_path,
@@ -118,6 +123,7 @@ def compare_image_colors(
         only_delta=only_delta,
         detail=detail,
         include_visual_payload=False,
+        raw_highlight_mode=raw_highlight_mode,
     )
 
 
@@ -227,9 +233,11 @@ def grade_image_nodes(
     - `rgb_mixer`: [Color] {"type": "rgb_mixer", "matrix": [[3x3]]}
     - `qualifier`: [Local] Pixel-level HSL/Luma mask (hue_center, hue_width, hue_feather, sat_min/max, luma_min/max, invert, nodes: [...])
 
-    `post_effects` (applied to rendered image only, skipped when baking .cube):
+    `post_effects` (applied uniformly in final display space; skipped when baking .cube):
     - `vignette`: {"amount": -0.3, "midpoint": 0.5, "feather": 0.5}
     - `film_grain`: {"amount": 0.08, "size": 1.5, "seed": 42}
+
+    `raw_highlight_mode` (camera RAW only): `"blend"` (default), `"headroom"` (+2 EV unclipped float32), `"clip"`, `"ignore"`.
     """
     res = grade_image(
         image_path,

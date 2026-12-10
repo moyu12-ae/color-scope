@@ -26,11 +26,22 @@ from .warper import analyze_color_warper, compute_warper_scatter_bins
 ALL_SECTIONS = ("scopes", "warper", "histogram", "palette")
 
 
-def load_image_rgb(image_path: str | Path, max_dim: int = 0) -> tuple[np.ndarray, dict[str, Any]]:
-    """Load raster or camera RAW image as normalized sRGB float32 array (H, W, 3) in [0, 1].
-    Default max_dim=0 preserves full native resolution while halving memory footprint vs float64.
+def load_image_rgb(
+    image_path: str | Path,
+    max_dim: int = 0,
+    *,
+    raw_highlight_mode: str = "blend",
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Load raster, ICC-tagged 16-bit TIFF, or camera RAW image as normalized sRGB float32 (H, W, 3).
+    RAW files preserve wide-gamut AP0 & headroom diagnostics in `meta` before display-referred mapping.
     """
-    return load_image(image_path, max_dim=max_dim, working_space="srgb_display", dtype=np.float32)
+    return load_image(
+        image_path,
+        max_dim=max_dim,
+        working_space="srgb_display",
+        dtype=np.float32,
+        raw_highlight_mode=raw_highlight_mode,
+    )
 
 
 def _build_visual_payload(
@@ -174,10 +185,11 @@ def analyze_image(
     histogram_bins: int = 16,
     detail: str = "standard",
     include_visual_payload: bool = False,
+    raw_highlight_mode: str = "blend",
 ) -> dict[str, Any]:
     """Run objective DaVinci-style color analysis on a single image."""
     selected = set(sections) if sections else set(ALL_SECTIONS)
-    rgb, meta = load_image_rgb(image_path, max_dim=max_dim)
+    rgb, meta = load_image_rgb(image_path, max_dim=max_dim, raw_highlight_mode=raw_highlight_mode)
 
     need_luma = bool(selected & {"scopes", "histogram", "palette"}) or include_visual_payload
     need_hsv = ("scopes" in selected) or (("warper" in selected or include_visual_payload) and warper_space == "hsv")
@@ -391,6 +403,7 @@ def compare_images(
     only_delta: bool = True,
     detail: str = "standard",
     include_visual_payload: bool = False,
+    raw_highlight_mode: str = "blend",
 ) -> dict[str, Any]:
     """Compare target image against reference image and return objective measurements + deltas.
 
@@ -409,6 +422,7 @@ def compare_images(
         histogram_bins=histogram_bins,
         detail=internal_detail,
         include_visual_payload=include_visual_payload,
+        raw_highlight_mode=raw_highlight_mode,
     )
     target_report = analyze_image(
         target_path,
@@ -421,6 +435,7 @@ def compare_images(
         histogram_bins=histogram_bins,
         detail=internal_detail,
         include_visual_payload=include_visual_payload,
+        raw_highlight_mode=raw_highlight_mode,
     )
     delta = _compute_objective_delta(ref_report, target_report)
 

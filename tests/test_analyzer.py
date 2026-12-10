@@ -254,3 +254,46 @@ def test_raw_pipeline_mocked(tmp_path: Path, monkeypatch) -> None:
     assert gr["is_raw"] is True
     assert gr["working_space"] == "linear_srgb"
     assert out_jpg.exists()
+
+
+def test_raw_headroom_mode_mocked(tmp_path: Path, monkeypatch) -> None:
+    import rawpy
+    from ai_color_analyzer.grader import grade_image
+
+    dummy_raw = tmp_path / "bright_clip.dng"
+    dummy_raw.write_bytes(b"MOCK_DNG_HDR")
+
+    class _FakeHdrRaw:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def postprocess(self, **kwargs):
+            assert kwargs.get("output_bps") == 16
+            assert kwargs.get("no_auto_bright") is True
+            # With bright=0.25, uint16=32768 represents ~2.0 linear ACES AP0 (+1 EV above diffuse white)
+            assert abs(float(kwargs.get("bright", 1.0)) - 0.25) < 1e-6
+            return np.full((60, 80, 3), 32768, dtype=np.uint16)
+
+    monkeypatch.setattr(rawpy, "imread", lambda _p: _FakeHdrRaw())
+    res = analyze_image(dummy_raw, sections=["scopes"], raw_highlight_mode="headroom")
+    meta = res["image_meta"]
+    assert meta["raw_highlight_mode"] == "headroom"
+    assert meta["raw_peak_linear"] > 1.9
+    assert meta["headroom_pixels_pct"] == 100.0
+    assert len(meta["raw_cie1931_xy"]) == 2
+
+    # Recover >1.0 RAW highlights cleanly below 88 IRE ceiling via ACES2 + soft_clip in ACEScct
+    out_jpg = tmp_path / "recovered_hdr.jpg"
+    gr = grade_image(
+        dummy_raw,
+        out_jpg,
+        [{"type": "soft_clip", "tone_mapper": "aces2", "high_knee": 0.65, "high_ceil": 0.88}],
+        working_space="acescct",
+        raw_highlight_mode="headroom",
+    )
+    assert gr["raw_highlight_mode"] == "headroom"
+    assert gr["raw_peak_linear"] > 1.9
+    assert analyze_image(out_jpg, sections=["scopes"])["scopes"]["luma_waveform"]["max_ire"] <= 89.0

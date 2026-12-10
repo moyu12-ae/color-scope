@@ -332,4 +332,61 @@ def test_wide_gamut_aces_ap0_gamut_compression_and_16bit_tiff(tmp_path: Path) ->
     reloaded, meta = load_image(out_tiff, max_dim=0, working_space="srgb_display", dtype=np.float32)
     assert meta["bit_depth"] == 16
     assert meta["original_mode"] == "RGB_16"
+    assert meta["source_space"] == "display_p3"
+    assert gr["icc_embedded"] is True
     assert reloaded.shape == (120, 160, 3)
+
+    # Verify closed-loop analysis parity: Display P3 TIFF vs direct sRGB export must measure matching chromaticity
+    out_srgb = tmp_path / "out_srgb.png"
+    grade_image(
+        src,
+        out_srgb,
+        [{"type": "subtractive", "density": 0.35}],
+        working_space="acescct",
+        output_space="srgb_display",
+    )
+    cie_p3 = analyze_image(out_tiff, sections=["scopes"])["scopes"]["cie_chromaticity"]["cie1931_xy_weighted_mean"]
+    cie_srgb = analyze_image(out_srgb, sections=["scopes"])["scopes"]["cie_chromaticity"]["cie1931_xy_weighted_mean"]
+    assert abs(cie_p3[0] - cie_srgb[0]) < 0.004
+    assert abs(cie_p3[1] - cie_srgb[1]) < 0.004
+
+
+def test_native_space_wb_subtractive_post_effects_and_bit_depth_guard(tmp_path: Path) -> None:
+    import pytest
+    from ai_color_analyzer.media_io import save_image
+
+    # 1. Explicit bit_depth=16 on PNG/JPEG must fail loudly instead of silently truncating to 8-bit
+    dummy = np.full((16, 16, 3), 0.5, dtype=np.float32)
+    with pytest.raises(ValueError, match="16-bit output"):
+        save_image(tmp_path / "bad16.png", dummy, bit_depth=16)
+
+    # 2. Native-space WB & Subtractive keep neutral gray invariant across ACEScct and DWG
+    from ai_color_analyzer.grader import apply_node_chain
+
+    gray = np.full((4, 3), 0.45, dtype=np.float32)
+    for ws in ("acescct", "dwg_intermediate"):
+        res = apply_node_chain(
+            gray,
+            [
+                {"type": "wb", "temp_shift": 0.0, "tint_shift": 0.0},
+                {"type": "subtractive", "density": 0.9},
+            ],
+            working_space=ws,
+            input_space=ws,
+            output_space=ws,
+            clip_output=False,
+        )
+        assert np.allclose(res, gray, atol=1e-5)
+
+    # 3. Vignette post-effect produces consistent display darkening even when output_space="acescct"
+    src = _make_sample_image(tmp_path / "src_post.png")
+    out_srgb = tmp_path / "vig_srgb.png"
+    out_acct = tmp_path / "vig_acct.png"
+    nodes = [{"type": "primaries", "contrast": 1.05}]
+    eff = {"vignette": {"amount": -0.35, "midpoint": 0.5, "feather": 0.5}}
+    r_srgb = grade_image(src, out_srgb, nodes, working_space="srgb_display", output_space="srgb_display", post_effects=eff)
+    r_acct = grade_image(src, out_acct, nodes, working_space="acescct", output_space="acescct", post_effects=eff)
+    assert r_acct["file_output_space"] == "srgb_display"
+    m_srgb = analyze_image(out_srgb, sections=["scopes"])["scopes"]["luma_waveform"]["mean_ire"]
+    m_acct = analyze_image(out_acct, sections=["scopes"])["scopes"]["luma_waveform"]["mean_ire"]
+    assert abs(m_srgb - m_acct) < 1.5

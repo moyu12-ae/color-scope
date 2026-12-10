@@ -94,6 +94,12 @@ def _add_common_analysis_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--warper-space", choices=["hsv", "oklab"], default="hsv", help="Color Warper space")
     parser.add_argument("--palette-count", type=int, default=6, help="Number of dominant colors to extract")
     parser.add_argument("--histogram-bins", type=int, default=16, help="Histogram bin count for AI JSON")
+    parser.add_argument(
+        "--raw-highlight",
+        choices=["blend", "headroom", "clip", "ignore"],
+        default="blend",
+        help="LibRaw highlight recovery mode (headroom preserves +2 EV unclipped float highlights)",
+    )
 
 
 def _emit_formatted(data: dict[str, Any], fmt: str, out_path: str | None) -> None:
@@ -160,7 +166,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_gr.add_argument("--working-space", choices=["srgb_display", "display_p3", "linear_srgb", "dwg_intermediate", "acescct", "aces_ap0"], default="srgb_display")
     p_gr.add_argument("--output-space", choices=["srgb_display", "display_p3", "linear_srgb", "dwg_intermediate", "acescct", "aces_ap0"], default="srgb_display")
     p_gr.add_argument("--bit-depth", type=int, choices=[8, 16], default=None, help="Output bit depth (default: 16 for TIFF, 8 otherwise)")
-    p_gr.add_argument("--raw-highlight", choices=["blend", "clip", "ignore"], default="blend", help="LibRaw highlight recovery mode (default: blend)")
+    p_gr.add_argument(
+        "--raw-highlight",
+        choices=["blend", "headroom", "clip", "ignore"],
+        default="blend",
+        help="LibRaw highlight mode (default: blend; headroom preserves +2 EV unclipped highlights)",
+    )
     p_gr.add_argument("--cube", help="Optional output .cube 3D LUT path")
     p_gr.add_argument("--lut-size", type=int, default=33, help="3D LUT lattice size (default: 33)")
     p_gr.add_argument("--lut-input-space", choices=["srgb_display", "display_p3", "linear_srgb", "dwg_intermediate", "acescct", "aces_ap0"], default="srgb_display")
@@ -194,6 +205,7 @@ def main(argv: list[str] | None = None) -> int:
             palette_count=args.palette_count,
             histogram_bins=args.histogram_bins,
             detail=args.detail,
+            raw_highlight_mode=args.raw_highlight,
         )
         _emit_formatted(data, args.format, args.out)
         return 0
@@ -211,6 +223,7 @@ def main(argv: list[str] | None = None) -> int:
             histogram_bins=args.histogram_bins,
             only_delta=not args.full,
             detail=args.detail,
+            raw_highlight_mode=args.raw_highlight,
         )
         _emit_formatted(data, args.format, args.out)
         return 0
