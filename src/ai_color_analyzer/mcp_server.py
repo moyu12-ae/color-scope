@@ -21,6 +21,13 @@ mcp = MCPServer(
         "Provides Luma Waveform, RGB Parade (Lift/Gamma/Gain), Vectorscope (12 sectors + skin-tone line), "
         "CIE 1931/1976 chromaticity (CCT/Duv), Color Warper 6x6 Chroma-Luma dual planes & Hue-Saturation spiderweb, "
         "Histograms, 9-Zone tone classification, and MMCQ dominant palette measurements.\n\n"
+        "Canonical 4-Stage Node Order for `grade_image_nodes` & `export_cube_lut_file`:\n"
+        "  1. White Balance (`wb`): linear-light illuminant calibration.\n"
+        "  2. Tone Foundation (`primaries`, `rgb_curves`, `grading_tone`, `soft_clip`): establish global contrast, "
+        "midtone pivot, and scope upper/lower bounds (highlight shoulder roll-off & shadow toe) FIRST.\n"
+        "  3. Subtractive & Color Design (`subtractive`, `hue_curves`, `hsl`, `rgb_mixer`, `qualifier`): "
+        "apply optical dye density, CMY/printer-point filtration, and hue convergence on the shaped tonal canvas.\n"
+        "  4. Spatial Post-Effects (`post_effects`: `vignette`, `film_grain`): render-only optical finishing.\n\n"
         "Numeric-Gate Iterative Grading Protocol (Token-Saving Rule):\n"
         "1. During intermediate grading/matching passes, DO NOT call image-returning preview tools (e.g. render_photo) "
         "or read intermediate image files visually. Instead, render/export the intermediate grade to disk (e.g. `grade_image_nodes` or LightCraft `export`) "
@@ -204,17 +211,17 @@ def grade_image_nodes(
     - `"dwg_intermediate"`: DaVinci Wide Gamut / DaVinci Intermediate log curve
     - `"acescct"`: Academy ACES AP1 / ACEScct log curve
 
-    Supported node types in `nodes`:
+    Supported node types in `nodes` (recommended order: wb -> tone/soft_clip -> subtractive/hue/hsl -> qualifier):
     - `wb`: {"type": "wb", "temp_shift": -100..100, "tint_shift": -100..100} (or rg_gain/bg_gain)
-    - `subtractive`: {"type": "subtractive", "density": -1..2, "cyan": 0, "magenta": 0, "yellow": 0, "printer_points": [r,g,b], "preserve_luma": false}
-    - `soft_clip`: {"type": "soft_clip", "high_knee": 0.68, "high_ceil": 0.88, "highlight_desat": 0.2, "low_knee": 0.14, "low_floor": 0.025, "tone_mapper": "aces2"}
-    - `grading_tone`: OCIO HDR zones (`blacks`, `shadows`, `midtones`, `highlights`, `whites`, `scontrast`)
-    - `primaries`: OCIO GradingPrimary (style="video"|"lin"|"log", exposure, contrast, pivot, saturation, lift, gamma, gain, offset)
-    - `rgb_curves`: OCIO B-Spline curves (style, master/red/green/blue as [[x,y], ...] in 0..1)
-    - `hue_curves`: OCIO 8 Hue Curves (hue_hue: [[deg, delta_deg]], hue_sat/hue_lum: [[deg, scale]], lum_sat/sat_sat/lum_lum/sat_lum: [[x,y]])
-    - `hsl`: Lightroom 8-band HSL (red/orange/yellow/green/aqua/blue/purple/magenta -> {"hue": -100..100, "sat": -100..100, "lum": -100..100})
-    - `rgb_mixer`: {"type": "rgb_mixer", "matrix": [[3x3]]}
-    - `qualifier`: Pixel-level HSL/Luma mask (hue_center, hue_width, hue_feather, sat_min/max, luma_min/max, invert, nodes: [...])
+    - `primaries`: [Tone] OCIO GradingPrimary (style="video"|"lin"|"log", exposure, contrast, pivot, saturation, lift, gamma, gain, offset)
+    - `rgb_curves`: [Tone] OCIO B-Spline curves (style, master/red/green/blue as [[x,y], ...] in 0..1)
+    - `grading_tone`: [Tone] OCIO HDR zones (`blacks`, `shadows`, `midtones`, `highlights`, `whites`, `scontrast`)
+    - `soft_clip`: [Tone Bounds] C1 highlight roll-off & shadow toe (`high_knee`, `high_ceil`, `highlight_desat`, `low_knee`, `low_floor`, `tone_mapper`: `"aces2"`)
+    - `subtractive`: [Color] Beer-Lambert optical density & CMY/printer-point filtration (`density`, `cyan`, `magenta`, `yellow`, `printer_points`, `preserve_luma`)
+    - `hue_curves`: [Color] OCIO 8 Hue Curves (hue_hue: [[deg, delta_deg]], hue_sat/hue_lum: [[deg, scale]], lum_sat/sat_sat/lum_lum/sat_lum: [[x,y]])
+    - `hsl`: [Color] Lightroom 8-band HSL (red/orange/yellow/green/aqua/blue/purple/magenta -> {"hue": -100..100, "sat": -100..100, "lum": -100..100})
+    - `rgb_mixer`: [Color] {"type": "rgb_mixer", "matrix": [[3x3]]}
+    - `qualifier`: [Local] Pixel-level HSL/Luma mask (hue_center, hue_width, hue_feather, sat_min/max, luma_min/max, invert, nodes: [...])
 
     `post_effects` (applied to rendered image only, skipped when baking .cube):
     - `vignette`: {"amount": -0.3, "midpoint": 0.5, "feather": 0.5}
